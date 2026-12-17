@@ -8,7 +8,7 @@ let memory_promptStartTime = null; // for optional old/new/similar RT
 let memory_awaitingAnswer = false;
 let memory_chosenMushroom = null;
 let memory_totalQuestions;
-let Memory_debug = false;
+let Memory_debug = true;
 
 let memory_promptMushroom = null; // the mushroom shown in the similarity/old-new prompt
 const MEMORY_IMAGE_LOAD_MAX_ATTEMPTS = 4;

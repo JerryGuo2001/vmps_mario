@@ -21,7 +21,7 @@ const MUSHROOM_PRELOAD_COMPLETE_PAUSE_MS = 75;
 
 // TEMP MUSHROOM PRELOAD DEBUG START
 // Remove this block and the helper calls below after deploy asset debugging is done.
-const MUSHROOM_PRELOAD_DEBUG = false;
+const MUSHROOM_PRELOAD_DEBUG = true;
 const MUSHROOM_PRELOAD_DEBUG_MAX_FAILURES = 20;
 // TEMP MUSHROOM PRELOAD DEBUG END
 
