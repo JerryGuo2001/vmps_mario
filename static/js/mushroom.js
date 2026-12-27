@@ -1,10 +1,8 @@
 /*******************************************************
  * VMPS Mario — Catalog-first Mushrooms (OOO Anchors)
- * LAZY IMAGE LOADING edition
  * ---------------------------------------------------
  * - Normalizes CSV to { filename,color,stem,cap,value }
- * - Builds OOO triplets but DOES NOT preload images.
- * - Use getOOOTrial(i) to load only what you need.
+ * - Prepares selected stimuli before each timed block or exploration map.
  *******************************************************/
 
 /* ==================== CONFIG ==================== */
@@ -90,7 +88,8 @@ function _imageRetrySrc(src, attempt) {
 
 function _imageSrcCandidates(src) {
   const raw = String(src || '').trim();
-  return Array.from(new Set([raw, _plusEncodedImageSrc(raw)].filter(Boolean)));
+  const lastGood = window.MUSHROOM_PRELOAD?.statusBySrc?.[raw]?.loadedSrc;
+  return Array.from(new Set([lastGood, raw, _plusEncodedImageSrc(raw)].filter(Boolean)));
 }
 
 function _loadImageAttempt(src, timeoutMs = IMG_LOAD_TIMEOUT_MS) {
@@ -100,19 +99,23 @@ function _loadImageAttempt(src, timeoutMs = IMG_LOAD_TIMEOUT_MS) {
       img.src = '';
       reject(new Error(`Image load timeout: ${src}`));
     }, timeoutMs);
-    img.onload  = () => { clearTimeout(timer); resolve(img); };
+    img.onload = () => {
+      clearTimeout(timer);
+      if (isLoadedStimulus(img)) resolve(img);
+      else reject(new Error(`Invalid image dimensions: ${src}`));
+    };
     img.onerror = () => { clearTimeout(timer); reject(new Error(`Failed to load: ${src}`)); };
     img.src = src;
   });
 }
 
-async function _loadImageWithRetry(src, timeoutMs = IMG_LOAD_TIMEOUT_MS) {
+async function _loadImageWithRetry(src, timeoutMs, refresh) {
   let lastError = null;
   const candidates = _imageSrcCandidates(src);
 
   for (let attempt = 1; attempt <= IMG_LOAD_MAX_ATTEMPTS; attempt++) {
     for (const candidateSrc of candidates) {
-      const attemptedSrc = _imageRetrySrc(candidateSrc, attempt);
+      const attemptedSrc = _imageRetrySrc(candidateSrc, refresh ? attempt + 1 : attempt);
       try {
         const img = await _loadImageAttempt(attemptedSrc, timeoutMs);
         if (window.MUSHROOM_PRELOAD?.statusBySrc) {
@@ -144,14 +147,137 @@ async function _loadImageWithRetry(src, timeoutMs = IMG_LOAD_TIMEOUT_MS) {
   throw lastError || new Error(`Failed to load: ${src}`);
 }
 
-function _loadImageOnce(src, timeoutMs = IMG_LOAD_TIMEOUT_MS) {
+function isLoadedStimulus(img) {
+  return !!(img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
+}
+
+function _loadImageOnce(src, timeoutMs = IMG_LOAD_TIMEOUT_MS, refresh = false) {
   if (_imageCache.has(src)) return _imageCache.get(src);
-  const p = _loadImageWithRetry(src, timeoutMs).catch(err => {
-    _imageCache.delete(src);
+  const pending = _loadImageWithRetry(src, timeoutMs, refresh).catch(err => {
+    if (_imageCache.get(src) === pending) _imageCache.delete(src);
     throw err;
   });
-  _imageCache.set(src, p);
-  return p;
+  _imageCache.set(src, pending);
+  return pending;
+}
+
+// A completed download can still need decoding. Retry a bad copy before play.
+async function readyStimulus(src) {
+  if (!src) throw new Error('Missing stimulus path');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // Bypass the browser cache too when the first copy could not be decoded.
+    const pending = _loadImageOnce(src, IMG_LOAD_TIMEOUT_MS, attempt > 0);
+    const img = await pending;
+    let timer;
+    try {
+      if (img.decode) {
+        await Promise.race([
+          img.decode(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Image decode timed out')), IMG_LOAD_TIMEOUT_MS);
+          })
+        ]);
+      }
+      if (!isLoadedStimulus(img)) throw new Error('Image has no pixels');
+      return img;
+    } catch (error) {
+      if (_imageCache.get(src) === pending) _imageCache.delete(src);
+      if (attempt) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+// A browser can discard decoded PNGs even when their <img> nodes are retained.
+// Game assets have fixed backing dimensions. DOM stimuli retain their aspect
+// ratio at the display's pixel density.
+function renderStimulus(img, src, width, height = null) {
+  const surface = document.createElement('canvas');
+  const scale = window.devicePixelRatio || 1;
+  surface.width = height ? width : Math.min(img.naturalWidth, Math.round(width * scale));
+  surface.height = height ?? Math.round(surface.width * img.naturalHeight / img.naturalWidth);
+  surface.style.width = width + 'px';
+  surface.dataset.src = src;
+  surface.setAttribute('role', 'img');
+  const context = surface.getContext('2d', { willReadFrequently: true });
+  if (!context) throw new Error('Could not prepare stimulus canvas');
+  context.drawImage(img, 0, 0, surface.width, surface.height);
+  // Flush deferred drawing here, before the timed presentation.
+  context.getImageData(0, 0, 1, 1);
+  return surface;
+}
+
+// Keep the assignments fixed across retries. Only retry failed images and
+// cap parallel decoding so block preparation cannot overwhelm the browser.
+async function prepareStimulusSet(phase, groups, width, progress = () => {}) {
+  const assignments = new Map();
+  for (const { trialIndex, files } of groups) {
+    for (const src of files) {
+      if (!assignments.has(src)) assignments.set(src, trialIndex);
+    }
+  }
+  const prepared = new Map();
+  progress(0, assignments.size);
+  while (prepared.size < assignments.size && !window.sessionForceEnded) {
+    const remaining = [...assignments.keys()].filter(src => !prepared.has(src));
+    let next = 0;
+    let failure;
+    async function worker() {
+      while (!failure && next < remaining.length && !window.sessionForceEnded) {
+        const src = remaining[next++];
+        try {
+          const img = await readyStimulus(src);
+          const surface = renderStimulus(img, src, width, phase === 'exploration' ? width : null);
+          prepared.set(src, surface);
+          progress(prepared.size, assignments.size);
+        } catch (error) {
+          failure ??= { src, error };
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, remaining.length) }, worker));
+    if (failure && !window.sessionForceEnded) {
+      const { src, error } = failure;
+      await new Promise(resolve => showStimulusRetry(phase, assignments.get(src), [src], error, resolve));
+    }
+  }
+  return prepared;
+}
+
+function showStimulusRetry(phase, trialIndex, files, error, retry) {
+  if (window.sessionForceEnded || document.getElementById('stimulusRetryOverlay')) return;
+  const event = {
+    id: participantData.id,
+    trial_type: 'stimulus_load_error',
+    phase,
+    stage: 'preload',
+    trial_index: trialIndex,
+    stimulus: files,
+    error_message: error.message,
+    time_elapsed: performance.now() - participantData.startTime
+  };
+  participantData.trials.push(event);
+  const overlay = document.createElement('div');
+  overlay.id = 'stimulusRetryOverlay';
+  overlay.setAttribute('role', 'alert');
+  Object.assign(overlay.style, {
+    position: 'fixed', inset: '0', zIndex: '1000001', background: '#fff',
+    display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '16px'
+  });
+  overlay.textContent = 'An image could not load. Check your connection and try again.';
+  const button = document.createElement('button');
+  button.textContent = 'Retry loading';
+  button.onclick = () => {
+    if (button.disabled || window.sessionForceEnded) return;
+    button.disabled = true;
+    overlay.remove();
+    event.retry_time_elapsed = performance.now() - participantData.startTime;
+    retry();
+  };
+  overlay.append(button);
+  document.body.append(overlay);
+  button.focus();
 }
 
 function basenameFromPath(p) {
@@ -1237,7 +1363,10 @@ async function getOOOTrial(i) {
   if (i < 0 || i >= OOOTriplets.length) return null;
   if (_OOOTrialsCache.has(i)) return _OOOTrialsCache.get(i);
   const tri = OOOTriplets[i];
-  const p = _materializeOOOTripletLazy(tri);
+  const p = _materializeOOOTripletLazy(tri).catch(error => {
+    if (_OOOTrialsCache.get(i) === p) _OOOTrialsCache.delete(i);
+    throw error;
+  });
   _OOOTrialsCache.set(i, p);
   return p;
 }
@@ -1247,8 +1376,7 @@ function prefetchOOO(i, lookahead = 2) {
   for (let k = 1; k <= lookahead; k++) {
     const j = i + k;
     if (j >= 0 && j < OOOTriplets.length && !_OOOTrialsCache.has(j)) {
-      const tri = OOOTriplets[j];
-      _OOOTrialsCache.set(j, _materializeOOOTripletLazy(tri));
+      getOOOTrial(j).catch(err => console.warn('[OOO] Prefetch failed', j, err));
     }
   }
 }

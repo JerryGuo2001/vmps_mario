@@ -351,6 +351,7 @@ async function loadMushroomCatalogRows() {
     .map(normalizeCatalogRow)
     .filter(row => row && row.filename);
 
+  if (!parsed.length) throw new Error('The mushroom catalog is empty.');
   window.mushroomCatalogRows = parsed;
   window.MUSHROOM_PRELOAD.rowsLoaded = true;
   return parsed;
@@ -522,7 +523,9 @@ function preloadSingleImageAttempt(src, timeoutMs = MUSHROOM_PRELOAD_ATTEMPT_TIM
       if (done) return;
       done = true;
       clearTimeout(timer);
+      img.onload = img.onerror = null;
       resolve({
+        image: ok ? img : null,
         attemptedSrc: src,
         ok: !!ok,
         errorType,
@@ -536,7 +539,7 @@ function preloadSingleImageAttempt(src, timeoutMs = MUSHROOM_PRELOAD_ATTEMPT_TIM
       finish(false, 'timeout');
     }, timeoutMs);
 
-    img.onload = () => finish(true);
+    img.onload = () => isLoadedStimulus(img) ? finish(true) : finish(false, 'invalid_dimensions');
     img.onerror = () => finish(false, 'error');
     img.src = src;
   });
@@ -554,6 +557,9 @@ async function preloadSingleImage(src, options = {}) {
       const result = await preloadSingleImageAttempt(attemptedSrc);
 
       if (result.ok) {
+        // Retain the actual image under its logical path, including URL fallbacks.
+        // Render selected stimuli separately before each block or map.
+        _imageCache.set(src, Promise.resolve(result.image));
         return {
           src,
           ok: true,
@@ -660,7 +666,7 @@ async function preloadMushroomCatalogAndAssets() {
     const failedSources = sources.filter(src => state.statusBySrc[src]?.ok === false);
     const previewFailedSources = failedSources.slice(0, 50);
     console.warn(
-      `[mushroom preload] ${state.failedCount} image(s) failed to load and will be skipped during the task:\n` +
+      `[mushroom preload] ${state.failedCount} image(s) failed to load before the task:\n` +
       previewFailedSources.map(src => `- ${src}`).join('\n') +
       (failedSources.length > previewFailedSources.length ? `\n... ${failedSources.length - previewFailedSources.length} more` : '')
     );
@@ -716,6 +722,7 @@ async function preloadRequiredGameAssets() {
     throw new Error(`Game asset preload incomplete: ${result.failed} failed (${failedPreview})`);
   }
 
+  prepareDoorImages();
   return result;
 }
 
@@ -886,7 +893,17 @@ function hideAllTaskScreens() {
     'instr-inline',
     'oddOneOutTaskDiv',
     'oooProgressContainer',
+    'masqSurveyOverlay',
+    'darsSurveyOverlay',
+    'quic5SurveyOverlay',
+    'fiveDCRSurveyOverlay',
+    'colorBlindSurveyOverlay',
     'postSurveyOverlay',
+    'stimulusRetryOverlay',
+    'mushroomPreloadOverlay',
+    'memoryLoadingOverlay',
+    'memoryTooFastOverlay',
+    'death-overlay',
     'sessionEndedOverlay'
   ];
 
@@ -905,13 +922,14 @@ function removeKnownTaskListeners() {
   try { document.removeEventListener('keydown', handleKeyPressOOO); } catch (_) {}
   try { window.removeEventListener('keydown', handleKeyDown); } catch (_) {}
   try { window.removeEventListener('keyup', handleKeyUp); } catch (_) {}
+  window.removeEventListener('blur', clearExploreKeys);
   try { window.removeEventListener('keydown', Memory_selectorKeyHandler); } catch (_) {}
   try { window.removeEventListener('keydown', handleMemoryResponse); } catch (_) {}
   try { window.removeEventListener('keydown', iden_handleKeyDown); } catch (_) {}
 
   try { _oooKeyListenerAttached = false; } catch (_) {}
   try { trialStartTimeOOO = null; } catch (_) {}
-  try { gameRunning = false; } catch (_) {}
+  try { gameRunning = false; clearInterval(hungerInterval); hungerInterval = null; } catch (_) {}
   try { freezeState = false; } catch (_) {}
   try { activeMushroom = null; } catch (_) {}
   try { mushroomDecisionStartTime = null; } catch (_) {}
@@ -1001,25 +1019,9 @@ function disarmIdleSessionTimeout() {
   });
 }
 
-async function participantAlreadyCompleted(id) {
-  if (!id) return false;
-
-  try {
-    if (typeof participantHasBlockedSession === 'function') {
-      return await participantHasBlockedSession(id);
-    }
-    if (typeof checkAndMaybeResume === 'function') {
-      const status = await checkAndMaybeResume(id);
-      return status === 'completed' || status === 'closed' || status === 'started';
-    }
-    if (typeof participantHasCompletedSurvey === 'function') {
-      return await participantHasCompletedSurvey(id);
-    }
-  } catch (err) {
-    console.warn('[task] Existing-participant check failed; allowing task to continue.', err);
-  }
-
-  return false;
+function warnBeforeLeavingTask(event) {
+  event.preventDefault();
+  event.returnValue = '';
 }
 
 async function forceEndSessionForInactivity() {
@@ -1034,7 +1036,7 @@ async function forceEndSessionForInactivity() {
       id: participantData.id,
       trial_index: (participantData.trials?.length || 0) + 1,
       trial_type: 'session_timeout',
-      reason: 'inactive_15min',
+      reason: 'inactive_5min',
       time_elapsed: participantData?.startTime ? (now - participantData.startTime) : null
     });
   } catch (_) {}
@@ -1059,13 +1061,14 @@ async function forceEndSessionForInactivity() {
   // 2) Save marker file so they cannot re-enter with same ID
   try {
     if (participantData?.id && typeof saveForceQuitMarkerCSV === 'function') {
-      await saveForceQuitMarkerCSV(participantData.id, 'inactive_15min');
+      await saveForceQuitMarkerCSV(participantData.id, 'inactive_5min');
       console.log('[task] Force-quit marker saved.');
     }
   } catch (err) {
     console.error('[task] Failed to save force-quit marker:', err);
   }
 
+  window.removeEventListener('beforeunload', warnBeforeLeavingTask);
   showSessionEndedPage(
     'You have been force quit of the experiment due to inactivity. Your session has been ended.'
   );
@@ -1088,7 +1091,14 @@ async function startWithID() {
       return;
     }
 
-    const alreadyCompleted = await participantAlreadyCompleted(idInput);
+    let alreadyCompleted;
+    try {
+      alreadyCompleted = await participantHasBlockedSession(idInput);
+    } catch (error) {
+      console.warn('[task] Session verification failed', error);
+      alert('Could not verify your participant ID. Please check your connection and try again.');
+      return;
+    }
     if (alreadyCompleted) {
       showSessionEndedPage(
         'This participant ID already has a completed or closed session. You cannot restart the experiment.'
@@ -1141,6 +1151,7 @@ async function startWithID() {
     const w = document.getElementById('welcome');
     if (w) w.style.display = 'none';
 
+    window.addEventListener('beforeunload', warnBeforeLeavingTask);
     armIdleSessionTimeout();
 
     showPhaseInstructions('ooo', () => {
@@ -1356,6 +1367,7 @@ function showPhaseInstructions(phaseKey, onDone) {
 
   // Use preloaded slides if available; otherwise preload now
   const useSlides = (cache) => {
+    if (window.sessionForceEnded) return;
     let slides = cache?.urls || [];
     let idx = 0;
 
@@ -1391,6 +1403,7 @@ function showPhaseInstructions(phaseKey, onDone) {
     }
 
     function finish() {
+      if (wrap.style.display === 'none' || window.sessionForceEnded) return;
       // Hide inline block and proceed
       wrap.style.display = 'none';
       if (typeof onDone === 'function') onDone();
@@ -1399,7 +1412,7 @@ function showPhaseInstructions(phaseKey, onDone) {
     }
 
     function keyNav(e) {
-      if (wrap.style.display === 'none') return;
+      if (wrap.style.display === 'none' || e.repeat || window.sessionForceEnded) return;
       if (e.key === 'ArrowLeft') {
         if (idx > 0) { idx--; render(); }
         e.preventDefault();
@@ -1468,6 +1481,12 @@ function startMemorry() {
 
 // Complete Task
 function completeExplore() {
+  if (!gameRunning || window.sessionForceEnded) return;
+  window.removeEventListener('keydown', handleKeyDown);
+  window.removeEventListener('keyup', handleKeyUp);
+  window.removeEventListener('blur', clearExploreKeys);
+  clearInterval(hungerInterval);
+  hungerInterval = null;
   if (practice_explore_on_off){
     gameRunning = false;
     const phases = document.querySelectorAll('.phase');
@@ -1553,12 +1572,16 @@ async function initGame() {
   accumulatedTime = 0;
 
   gameRunning = true;
-  handleEatingChecker;
+  handleEatingChecker = false;
+  activeMushroom = null;
+  mushroomDecisionStartTime = null;
+  freezeState = false;
+  freezeTime = 0;
+  revealOnlyValue = false;
 
   // --- Freeze helpers: snapshot + "instant decision freeze" after head-hit ---
   decisionFreezeSnapshot = null;
   wasInDecisionFreeze = false;
-  lastDecisionStartTime = null;
 
   character = createCharacter();
   gravity = 0.5;
@@ -1571,12 +1594,6 @@ async function initGame() {
     currentQuestion = 2;
     currentCanvas = 1;
   }
-
-  /* FREEZE STATE SAFETY */
-  if (typeof window.freezeState === 'undefined') window.freezeState = false;
-  /* FREEZE TIME SAFETY */
-  if (typeof window.freezeTime === 'undefined') window.freezeTime = 0;
-
 
   showPrompt = false;
 
@@ -1592,15 +1609,12 @@ async function initGame() {
     groundPlatforms = generateGroundPlatforms(worldWidth, 200, 400);
   }
 
-  try {
-    mushrooms = await generateMushroom(5);
-  } catch (err) {
-    console.warn('[init mushrooms]', err);
-    mushrooms = [];
-  }
+  mushrooms = currentCanvas === 4 ? await generateMushroom(5) : [];
+  if (window.sessionForceEnded) return;
 
   window.addEventListener('keydown', handleKeyDown);
   window.addEventListener('keyup', handleKeyUp);
+  window.addEventListener('blur', clearExploreKeys);
 
   requestAnimationFrame(updateGame);
 }
@@ -1617,58 +1631,21 @@ let handleEatingChecker;
 // --- Freeze helpers: snapshot + "instant decision freeze" after head-hit ---
 let decisionFreezeSnapshot = null;
 let wasInDecisionFreeze = false;
-let lastDecisionStartTime = null;
 
 function isDecisionFreezeActive() {
   return !!(freezeState && activeMushroom);
 }
 
-// Start the decision freeze as soon as we detect a NEW head-hit
-function maybeStartImmediateDecisionFreeze() {
-  // declared in game_env.js
-  if (typeof mushroomDecisionStartTime === 'undefined') return;
-
-  // New head-hit when startTime becomes non-null and changes
-  if (
-    mushroomDecisionStartTime !== null &&
-    mushroomDecisionStartTime !== lastDecisionStartTime &&
-    !freezeState &&
-    !activeMushroom
-  ) {
-    lastDecisionStartTime = mushroomDecisionStartTime;
-
-    if (Array.isArray(mushrooms)) {
-      // Prefer a visible, not-yet-decided mushroom
-      let m = mushrooms.find(m => m.isVisible && !m.growthComplete && !m.decisionMade);
-      if (!m) m = mushrooms.find(m => m.isVisible);
-
-      if (m) {
-        if (typeof isRenderableMushroomObject === 'function' && !isRenderableMushroomObject(m)) {
-          if (typeof skipBuggedMushroomTrial === 'function') {
-            skipBuggedMushroomTrial('explore_revealed_mushroom_image_missing', m);
-          }
-          return;
-        }
-
-        markMushroomSeenOnce(m, currentRoom);
-
-        activeMushroom = m;
-        freezeState = true;
-        mushroomDecisionTimer = 0;
-        // Skip waiting for growth animation – treat as fully grown
-        m.growthComplete = true;
-      }
-    }
-  }
-}
-
-
-
 function updateGame(currentTime) {
-  if (!gameRunning) return;
-
-  // 0) As soon as we detect a NEW head-hit, start the decision freeze
-  maybeStartImmediateDecisionFreeze();
+  if (!gameRunning || window.sessionForceEnded) return;
+  if (regeneratingMushrooms) {
+    // No movement, door choices or catch-up steps during map preparation.
+    lastTime = currentTime;
+    accumulatedTime = 0;
+    requestAnimationFrame(updateGame);
+    return;
+  }
+  const frameMs = lastTime ? Math.max(0, currentTime - lastTime) : 0;
 
   const decisionFreezeActive = isDecisionFreezeActive();
 
@@ -1720,17 +1697,9 @@ function updateGame(currentTime) {
       }
     }
 
-    if (typeof isRenderableMushroomObject === 'function' && !isRenderableMushroomObject(activeMushroom)) {
-      if (typeof skipBuggedMushroomTrial === 'function') {
-        skipBuggedMushroomTrial('explore_active_mushroom_image_missing', activeMushroom);
-      }
-      requestAnimationFrame(updateGame);
-      return;
-    }
-
     if (freezeTime > 0) {
       handleEatingChecker = true;
-      freezeTime -= 16;
+      freezeTime = Math.max(0, freezeTime - frameMs);
       requestAnimationFrame(updateGame);
       return;
     }
@@ -1744,20 +1713,22 @@ function updateGame(currentTime) {
       return;
     }
 
-    mushroomDecisionTimer += 16;
 
     clearCanvas();
     drawBackground_canvas4();
     drawHP_canvas4();
     drawCharacter_canvas4();
     drawMushroomQuestionBox();
-
-    if (keys['e']) {
-      if (activeMushroom?.decisionMade) return;
-      activeMushroom.decisionMade = true;
-
-      const rt = performance.now() - mushroomDecisionStartTime;
-      const timeElapsed = performance.now() - participantData.startTime;
+    if (mushroomDecisionStartTime === null) {
+      keys.e = keys.q = false;
+      mushroomDecisionStartTime = performance.now();
+      markMushroomSeenOnce(activeMushroom, currentRoom);
+    }
+    const response = activeMushroom.response;
+    const now = response?.time ?? performance.now();
+    const rt = now - mushroomDecisionStartTime;
+    const timeElapsed = now - participantData.startTime;
+    if (response?.key === 'e' && rt < maxDecisionTime) {
 
       participantData.trials.push({
         id: participantData.id,
@@ -1787,12 +1758,7 @@ function updateGame(currentTime) {
 
       mushroomDecisionStartTime = null;
 
-    } else if (keys['q'] || mushroomDecisionTimer >= maxDecisionTime) {
-      if (activeMushroom?.decisionMade) return;
-      activeMushroom.decisionMade = true;
-
-      const rt = performance.now() - mushroomDecisionStartTime;
-      const timeElapsed = performance.now() - participantData.startTime;
+    } else if (response?.key === 'q' || rt >= maxDecisionTime) {
 
       participantData.trials.push({
         id: participantData.id,
@@ -1800,7 +1766,7 @@ function updateGame(currentTime) {
         trial_type: 'explore_decision',
         stimulus: activeMushroom?.imagefilename || 'unknown',
         value: activeMushroom?.value ?? null,
-        decision: (keys['q'] ? 'ignore' : 'timeout'),
+        decision: rt >= maxDecisionTime ? 'timeout' : 'ignore',
         rt,
         time_elapsed: timeElapsed,
         room: currentRoom,
@@ -1825,18 +1791,19 @@ function updateGame(currentTime) {
       lastTime = currentTime;
       accumulatedTime = 0;
     }
-    freezeTime -= 16;
+    freezeTime = Math.max(0, freezeTime - frameMs);
     requestAnimationFrame(updateGame);
     return;
   }
   freezeTime = 0;
 
   // 3) Normal game loop
-  let deltaTime = (currentTime - lastTime) / 1000;
+  // Avoid replaying thousands of physics steps after instructions or a tab switch.
+  const deltaTime = Math.min(frameMs, 100) / 1000;
   lastTime = currentTime;
   accumulatedTime += deltaTime;
 
-  while (accumulatedTime >= targetTimeStep) {
+  while (gameRunning && !regeneratingMushrooms && accumulatedTime >= targetTimeStep) {
     clearCanvas();
 
     if (currentCanvas == 1) {
@@ -1873,6 +1840,10 @@ function updateGame(currentTime) {
       drawCharacter_canvas4();
       drawHP_canvas4();
       handleMovement_canvas4();
+      if (activeMushroom || regeneratingMushrooms) {
+        accumulatedTime = 0;
+        break;
+      }
       drawHungerCountdown();
       hungry();
       checkHP_canvas4();
@@ -1904,12 +1875,10 @@ function updateGame(currentTime) {
     accumulatedTime -= targetTimeStep;
   }
 
-  if (gameRunning) {
-    requestAnimationFrame(updateGame);
-  }
-
   if (explorationCompleteTriggered || currentQuestion > totalQuestions) {
     completeExplore();
+  } else if (gameRunning) {
+    requestAnimationFrame(updateGame);
   }
 
 

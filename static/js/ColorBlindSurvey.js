@@ -202,25 +202,23 @@
     pageRoot.id = "cbsPageRoot";
     card.appendChild(pageRoot);
 
+    await preparePlates(overlay);
+  }
+
+  async function preparePlates(overlay) {
     renderLoadingState("Loading color vision plates...");
-
-    const preloadResult = await preloadAllPlates(_plates);
-
-    console.log("[ColorBlindSurvey] preload result:", preloadResult);
-    _plates = preloadResult.loadedPlates;
-
-    if (!_plates.length) {
-      renderFatalLoadError(new Error(
-        "No screening images could be loaded.\n\n" +
-        preloadResult.failed.map(f => `${f.id}: ${f.path}`).join("\n")
-      ));
+    const { loadedPlates, failed } = await preloadAllPlates(_plates);
+    if (window.sessionForceEnded || !_started) return;
+    if (failed.length) {
+      // A partial screen would change both the score and its denominator.
+      renderFatalLoadError(new Error("Check your connection and retry the screening."));
+      const retry = document.createElement("button");
+      retry.textContent = "Retry loading images";
+      retry.onclick = () => preparePlates(overlay);
+      document.getElementById("cbsPageRoot").append(retry);
       return;
     }
-
-    if (preloadResult.failed.length) {
-      console.warn("[ColorBlindSurvey] Some plates failed to load:", preloadResult.failed);
-    }
-
+    _plates = loadedPlates;
     renderCurrentPlate();
     overlay.scrollTop = 0;
   }
@@ -362,9 +360,8 @@
     imgWrap.style.marginBottom = "16px";
     pageRoot.appendChild(imgWrap);
 
-    const img = document.createElement("img");
-    img.alt = item.id || "color vision plate";
-    img.src = item._resolvedPath || item.img;
+    const img = item._image;
+    img.alt = "Color vision plate";
     img.style.display = "block";
     img.style.maxWidth = "100%";
     img.style.maxHeight = `${Number(_options.plateHeight) || 340}px`;
@@ -650,10 +647,11 @@
     for (const plate of plates) {
       const tries = buildPathCandidates(plate.img, _options.imageBasePath);
       let resolved = null;
+      let image;
 
       for (const path of tries) {
         try {
-          await preloadImage(path);
+          image = await preloadImage(path);
           resolved = path;
           break;
         } catch (e) {
@@ -662,7 +660,7 @@
       }
 
       if (resolved) {
-        loadedPlates.push({ ...plate, _resolvedPath: resolved });
+        loadedPlates.push({ ...plate, _resolvedPath: resolved, _image: image });
       } else {
         failed.push({
           id: plate.id,
@@ -724,27 +722,15 @@
   function preloadImage(src) {
     return new Promise((resolve, reject) => {
       const img = new Image();
-      let done = false;
-
-      const cleanup = () => {
-        img.onload = null;
-        img.onerror = null;
-      };
-
-      img.onload = () => {
-        if (done) return;
-        done = true;
-        cleanup();
-        resolve(src);
-      };
-
-      img.onerror = () => {
-        if (done) return;
-        done = true;
-        cleanup();
-        reject(new Error(`Failed to load ${src}`));
-      };
-
+      const timer = setTimeout(() => finish(false), 10000);
+      function finish(ok) {
+        clearTimeout(timer);
+        img.onload = img.onerror = null;
+        if (ok) resolve(img);
+        else reject(new Error(`Failed to load ${src}`));
+      }
+      img.onload = () => finish(img.naturalWidth > 0 && img.naturalHeight > 0);
+      img.onerror = () => finish(false);
       img.src = src;
     });
   }

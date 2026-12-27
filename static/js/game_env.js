@@ -22,198 +22,42 @@ let canvas = document.getElementById('gameCanvas');
 let ctx = canvas.getContext('2d');
 let freezeState = false;
 let activeMushroom = null;
-let mushroomDecisionTimer = 0;
 const maxDecisionTime = 5000; // 5 seconds in ms
 let revealOnlyValue;
 let mushroomTrialIndex = 0;
 let mushroomDecisionStartTime = null;
-let regeneratingMushrooms = false;  // NEW: prevent double-regeneration
+let regeneratingMushrooms = false;
 let explorationCompleteTriggered = false;
 
 
-function getMushroomPreloadStatusBySrc() {
-  return window.MUSHROOM_PRELOAD?.statusBySrc || Object.create(null);
-}
-
-function getMushroomAssetStatus(src) {
-  const resolved = String(src || '').trim();
-  if (!resolved) return null;
-  return getMushroomPreloadStatusBySrc()[resolved] || null;
-}
-
-function isUsableMushroomAsset(src) {
-  const status = getMushroomAssetStatus(src);
-  if (!status) return true;
-  return status.ok === true;
-}
-
-function isRenderableMushroomObject(mushroomObj) {
-  if (!mushroomObj) return false;
-  if (mushroomObj.imageError === true) return false;
-  if (mushroomObj.imageLoaded === true) return true;
-  const img = mushroomObj.image;
-  return !!(img && img.complete && img.naturalWidth > 0);
-}
-
-const EXPLORE_MUSHROOM_IMAGE_MAX_ATTEMPTS = 4;
-const EXPLORE_MUSHROOM_IMAGE_TIMEOUT_MS = 8000;
-const EXPLORE_MUSHROOM_IMAGE_RETRY_DELAY_MS = 1200;
-
-function exploreMushroomImageDelay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function explorePlusEncodedImageSrc(src) {
-  if (/^data:/i.test(String(src || '').trim())) return src;
+// A room's sampling depends on the chosen door and the participant's history.
+// Finish preparing that map before the first box can be hit.
+async function prepareExploreMap(items) {
+  regeneratingMushrooms = true;
+  let progress = 0;
+  let visible = false;
+  const showProgress = () => updateMushroomPreloadOverlay(progress, 'Preparing the next map.');
+  const timer = setTimeout(() => {
+    if (window.sessionForceEnded) return;
+    visible = true;
+    showProgress();
+  }, 200);
   try {
-    const url = new URL(String(src || ''), window.location.href);
-    url.pathname = url.pathname.replace(/\+/g, '%2B');
-    return url.href;
-  } catch (_) {
-    return String(src || '').replace(/\+/g, '%2B');
+    const files = items.map(item => item.imagefilename);
+    const surfaces = await prepareStimulusSet('exploration',
+      [{ trialIndex: mushroomTrialIndex, files }], window.MUSHROOM_DISPLAY_SIZE,
+      (done, total) => {
+        progress = total ? done / total * 100 : 0;
+        if (visible && !window.sessionForceEnded) showProgress();
+      });
+    for (const item of items) item.image = surfaces.get(item.imagefilename);
+    return items;
+  } finally {
+    clearTimeout(timer);
+    if (visible) hideMushroomPreloadOverlay();
+    regeneratingMushrooms = false;
   }
 }
-
-function exploreImageRetrySrc(src, attempt) {
-  if (attempt <= 1) return src;
-  if (/^data:/i.test(String(src || '').trim())) return src;
-  try {
-    const url = new URL(String(src || ''), window.location.href);
-    url.searchParams.set('_mushroom_retry', `${attempt}_${Date.now()}`);
-    return url.href;
-  } catch (_) {
-    const sep = String(src || '').includes('?') ? '&' : '?';
-    return `${src}${sep}_mushroom_retry=${attempt}_${Date.now()}`;
-  }
-}
-
-function exploreImageSrcCandidates(src) {
-  const raw = String(src || '').trim();
-  return Array.from(new Set([raw, explorePlusEncodedImageSrc(raw)].filter(Boolean)));
-}
-
-function loadExploreMushroomImageAttempt(img, src, timeoutMs = EXPLORE_MUSHROOM_IMAGE_TIMEOUT_MS) {
-  return new Promise((resolve) => {
-    let done = false;
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      img.onload = null;
-      img.onerror = null;
-    };
-
-    const finish = (ok) => {
-      if (done) return;
-      done = true;
-      cleanup();
-      resolve(!!ok);
-    };
-
-    const timer = setTimeout(() => {
-      img.src = '';
-      finish(false);
-    }, timeoutMs);
-
-    img.onload = () => finish(true);
-    img.onerror = () => finish(false);
-    img.src = src;
-  });
-}
-
-async function loadExploreMushroomImageWithRetry(img, src, mushroomObj) {
-  if (!img || !src) return false;
-
-  const candidates = exploreImageSrcCandidates(src);
-  mushroomObj.imageLoaded = false;
-  mushroomObj.imageError = false;
-  mushroomObj.imageLoading = true;
-
-  for (let attempt = 1; attempt <= EXPLORE_MUSHROOM_IMAGE_MAX_ATTEMPTS; attempt++) {
-    for (const candidateSrc of candidates) {
-      const attemptedSrc = exploreImageRetrySrc(candidateSrc, attempt);
-      const ok = await loadExploreMushroomImageAttempt(img, attemptedSrc);
-      if (ok) {
-        mushroomObj.imageLoadSrc = attemptedSrc;
-        mushroomObj.imageLoaded = true;
-        mushroomObj.imageError = false;
-        mushroomObj.imageLoading = false;
-        if (window.MUSHROOM_PRELOAD?.statusBySrc && mushroomObj.imagefilename) {
-          window.MUSHROOM_PRELOAD.statusBySrc[mushroomObj.imagefilename] = {
-            src: mushroomObj.imagefilename,
-            ok: true,
-            loadedSrc: attemptedSrc,
-            recoveredDuringUse: true
-          };
-        }
-        return true;
-      }
-    }
-
-    if (attempt < EXPLORE_MUSHROOM_IMAGE_MAX_ATTEMPTS) {
-      await exploreMushroomImageDelay(EXPLORE_MUSHROOM_IMAGE_RETRY_DELAY_MS * attempt);
-    }
-  }
-
-  mushroomObj.imageLoaded = false;
-  mushroomObj.imageError = true;
-  mushroomObj.imageLoading = false;
-  if (window.MUSHROOM_PRELOAD?.statusBySrc && mushroomObj.imagefilename) {
-    window.MUSHROOM_PRELOAD.statusBySrc[mushroomObj.imagefilename] = {
-      src: mushroomObj.imagefilename,
-      ok: false,
-      attemptedDuringUse: true
-    };
-  }
-  return false;
-}
-
-function removeSpecificMushroom(mushroomObj) {
-  if (!Array.isArray(mushrooms) || !mushroomObj) return;
-  const idx = mushrooms.indexOf(mushroomObj);
-  if (idx !== -1) mushrooms.splice(idx, 1);
-}
-
-function logBuggedMushroomTrial(reason, mushroomObj, extra = {}) {
-  if (typeof participantData === 'undefined' || !participantData?.trials) return;
-  participantData.trials.push({
-    id: participantData.id,
-    trial_type: 'bugged_trial',
-    bug_reason: reason || 'unknown_mushroom_bug',
-    stimulus: mushroomObj?.imagefilename || mushroomObj?.filename || mushroomObj?.image?.src || null,
-    value: mushroomObj?.value ?? null,
-    room: String(currentRoom || '').trim().toLowerCase() || null,
-    room_repetition: roomRepetitionMap?.[currentRoom] || null,
-    hp: character?.hp ?? null,
-    mushroom_x: mushroomObj?.x ?? null,
-    mushroom_y: mushroomObj?.y ?? null,
-    time_elapsed: participantData?.startTime ? (performance.now() - participantData.startTime) : null,
-    ...extra
-  });
-}
-
-function skipBuggedMushroomTrial(reason, mushroomObj, extra = {}) {
-  if (!mushroomObj || mushroomObj._bugLogged) {
-    if (mushroomObj === activeMushroom) {
-      activeMushroom = null;
-      freezeState = false;
-      mushroomDecisionStartTime = null;
-    }
-    return;
-  }
-
-  mushroomObj._bugLogged = true;
-  logBuggedMushroomTrial(reason, mushroomObj, extra);
-  removeSpecificMushroom(mushroomObj);
-
-  if (mushroomObj === activeMushroom) {
-    activeMushroom = null;
-    freezeState = false;
-    mushroomDecisionStartTime = null;
-    mushroomDecisionTimer = 0;
-    revealOnlyValue = false;
-  }
-}
-
 
 const MIN_ROOM_ENTRIES_BEFORE_CLEAR = 3;
 const roomEntryCount = Object.create(null); // room -> #door entries
@@ -669,6 +513,7 @@ function logExploreSeenEvent(mushroomObj, roomHere) {
   participantData.trials.push({
     id: participantData.id,
     trial_type: 'explore_seen',
+    trial_index: mushroomTrialIndex,
     room: String(roomHere || currentRoom || '').trim().toLowerCase(),
     type_key: mushroomObj?._expId || expMushroomId(mushroomObj) || null,
     imagefilename: expBaseImageName(imgRaw) || imgRaw, // store base if possible
@@ -917,7 +762,10 @@ function getAllGameAssetPreloadEntries() {
   return entries;
 }
 
-function preloadImageElement(entry, timeoutMs = 15000) {
+// The backgrounds and doors share bandwidth during startup (~20 MB in total).
+const GAME_ASSET_PRELOAD_TIMEOUT_MS = 45000;
+
+function preloadImageElement(entry, timeoutMs = GAME_ASSET_PRELOAD_TIMEOUT_MS) {
   const img = entry.img;
   const src = entry.src;
   startImageLoadOnce(img, src);
@@ -956,7 +804,7 @@ function preloadImageElement(entry, timeoutMs = 15000) {
 async function preloadExploreAssets(options = {}) {
   const entries = getAllGameAssetPreloadEntries();
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
-  const timeoutMs = options.timeoutMs || 15000;
+  const timeoutMs = options.timeoutMs || GAME_ASSET_PRELOAD_TIMEOUT_MS;
   let done = 0;
 
   onProgress(0, entries.length, null);
@@ -1163,7 +1011,7 @@ async function generateMushroom(count = 5) {
   if (!plats.length) return [];
 
   // ---- full catalog ----
-  const allRows = (window.mushroomCatalogRows || []).filter(row => row && row.filename && isUsableMushroomAsset(row.filename));
+  const allRows = (window.mushroomCatalogRows || []).filter(row => row && row.filename);
   if (!allRows.length) return [];
 
   // Normalize env name
@@ -1377,6 +1225,18 @@ async function generateMushroom(count = 5) {
     perPlat = genericAllocation(plats.length, count);
   }
 
+  function place(row, x, y, groundPlatformIndex) {
+    const item = {
+      x, y, groundPlatformIndex,
+      type: 0,
+      value: row.value,
+      color: row.color,
+      imagefilename: row.filename,
+      _expId: expTypeKeyFromRow(row)
+    };
+    items.push(item);
+  }
+
   let rowIdx = 0;
   for (let pi = 0; pi < plats.length && rowIdx < chosenRows.length; pi++) {
     const p = plats[pi];
@@ -1387,32 +1247,7 @@ async function generateMushroom(count = 5) {
     const boxTopY = (p.y - BOX_CLEARANCE) - BOX_H - 75;
 
     for (let j = 0; j < xs.length && rowIdx < chosenRows.length; j++) {
-      const r = chosenRows[rowIdx++];
-      const img = new Image();
-      const preloadStatus = getMushroomAssetStatus(r.filename);
-      const imageSrc = preloadStatus?.loadedSrc || r.filename;
-      const expId = expTypeKeyFromRow(r);
-
-      const item = {
-        x: xs[j],
-        y: boxTopY,
-        type: 0,
-        value: r.value,
-        isVisible: false,
-        growthFactor: 0,
-        growthSpeed: 0.05,
-        growthComplete: false,
-        color: r.color,
-        imagefilename: r.filename,
-        imageLoadSrc: imageSrc,
-        image: img,
-        groundPlatformIndex: pi,
-        _expId: expId,
-        imageLoaded: preloadStatus ? preloadStatus.ok === true : false,
-        imageError: preloadStatus ? preloadStatus.ok === false : false,
-      };
-      loadExploreMushroomImageWithRetry(img, imageSrc, item);
-      items.push(item);
+      place(chosenRows[rowIdx++], xs[j], boxTopY, pi);
     }
   }
 
@@ -1421,34 +1256,10 @@ async function generateMushroom(count = 5) {
     const x0 = Math.round((p0.startX + p0.endX) / 2);
     const y0 = (p0.y - BOX_CLEARANCE) - BOX_H - 75;
 
-    const r = chosenRows[rowIdx++];
-    const img = new Image();
-    const preloadStatus = getMushroomAssetStatus(r.filename);
-    const imageSrc = preloadStatus?.loadedSrc || r.filename;
-    const expId = expTypeKeyFromRow(r);
-    const item = {
-      x: x0,
-      y: y0,
-      type: 0,
-      value: r.value,
-      isVisible: false,
-      growthFactor: 0,
-      growthSpeed: 0.05,
-      growthComplete: false,
-      color: r.color,
-      imagefilename: r.filename,
-      imageLoadSrc: imageSrc,
-      image: img,
-      groundPlatformIndex: 0,
-      _expId: expId,
-      imageLoaded: preloadStatus ? preloadStatus.ok === true : false,
-      imageError: preloadStatus ? preloadStatus.ok === false : false,
-    };
-    loadExploreMushroomImageWithRetry(img, imageSrc, item);
-    items.push(item);
+    place(chosenRows[rowIdx++], x0, y0, 0);
   }
 
-  return items;
+  return prepareExploreMap(items);
 }
 
 
@@ -1589,7 +1400,7 @@ function proceedFromRoom(reason = 'p') {
   currentQuestion += 1;
   console.log("Proceeding to next question: " + currentQuestion);
 
-  roomChoiceStartTime = performance.now();
+  roomChoiceStartTime = null;
   doorsAssigned = false;
 }
 
@@ -1599,6 +1410,7 @@ function drawMysBox() {
   const prev = charRectWorld();
 
   mushrooms.forEach(mushroom => {
+    if (activeMushroom) return;
     // draw box
     const boxX_world = mushroom.x;
     const boxY_top   = mushroom.y;
@@ -1636,12 +1448,12 @@ function drawMysBox() {
     // 2) HEAD-HIT FROM BELOW
     if (character.velocityY < 0 && hOver &&
         prev.top >= boxBottom && nextTop <= boxBottom) {
-      mushroom.isVisible = true;
-      // NEW: count as "seen" at first reveal
-      markMushroomSeenOnce(mushroom, currentRoom);
-
-      if (mushroomDecisionStartTime === null) mushroomDecisionStartTime = performance.now();
-
+      // Reserve this exact box immediately. The decision loop will draw it,
+      // mark it seen, and start the clock together when the image is ready.
+      activeMushroom = mushroom;
+      freezeState = true;
+      mushroomDecisionStartTime = null;
+      keys.e = keys.q = false;
       character.y = boxBottom;
       character.velocityY = 0;
       return;
@@ -1674,73 +1486,6 @@ function drawMysBox() {
       }
     }
 
-    // draw mushroom ONLY IF revealed by head-hit
-    if (mushroom.isVisible) {
-      if (!isRenderableMushroomObject(mushroom)) {
-        if (mushroom.imageLoading) return;
-        skipBuggedMushroomTrial('explore_visible_mushroom_image_missing', mushroom);
-        return;
-      }
-
-      if (!mushroom.growthComplete) {
-        mushroom.growthFactor = Math.min(mushroom.growthFactor + mushroom.growthSpeed, 1);
-        if (mushroom.growthFactor === 1) {
-          mushroom.growthComplete = true;
-          freezeState = true;
-          activeMushroom = mushroom;
-          mushroomDecisionTimer = 0;
-        }
-      }
-      const mW = 30 + 20 * mushroom.growthFactor;
-      const mH = 30 + 20 * mushroom.growthFactor;
-      const mScreenX = worldToScreenX(mushroom.x);
-      ctx.drawImage(mushroom.image, mScreenX - mW/2, mushroom.y - mH, mW, mH);
-
-      const charCenterXWorld = character.worldX + character.width/2;
-      if (Math.abs(charCenterXWorld - mushroom.x) <= 30 &&
-          Math.abs(character.y + character.height - mushroom.y) <= 30) {
-        showPrompt = true;
-        ctx.fillStyle = '#000';
-        ctx.font = '16px Arial';
-        ctx.fillText('Press E to eat', mScreenX - 40, mushroom.y - 50);
-
-        if (keys['e']) {
-          let staminaChange = 0;
-          if (mushroom.value === 'reset') {
-            staminaChange = 'reset';
-            character.hp = 0;
-          } else {
-            const delta = getNumericValue(mushroom.value);
-            character.hp = clampHP(character.hp + delta);
-            staminaChange = delta;
-          }
-
-          const heartMessage = document.createElement('div');
-          heartMessage.style.position = 'fixed';
-          heartMessage.style.top = '50%';
-          heartMessage.style.left = '50%';
-          heartMessage.style.transform = 'translate(-50%, -50%)';
-          heartMessage.style.fontSize = '50px';
-          heartMessage.style.fontWeight = 'bold';
-          heartMessage.style.zIndex = '1000';
-          if (staminaChange === 'reset') {
-            heartMessage.style.color = 'green';
-            heartMessage.innerText = 'Toxic!';
-          } else if (staminaChange > 0) {
-            heartMessage.style.color = 'red';
-            heartMessage.innerText = '❤️ + ' + staminaChange;
-          } else {
-            heartMessage.style.color = 'green';
-            heartMessage.innerText = '❤️ ' + staminaChange;
-          }
-          document.body.appendChild(heartMessage);
-          setTimeout(() => { document.body.removeChild(heartMessage); }, 2000);
-
-          const idx = mushrooms.indexOf(mushroom);
-          if (idx !== -1) mushrooms.splice(idx, 1);
-        }
-      }
-    }
   });
 
   return canJump;
@@ -1750,110 +1495,9 @@ function removeActiveMushroom() {
   const index = mushrooms.indexOf(activeMushroom);
   if (index !== -1) mushrooms.splice(index, 1);
   activeMushroom = null;
+  mushroomDecisionStartTime = null;
+  keys.e = keys.q = false;
   freezeState = false;
-}
-
-async function handleMushroomCollision_canvas4() {
-  mushrooms.forEach((mushroom, index) => {
-    if (!mushroom.isVisible) return;
-    if (!isRenderableMushroomObject(mushroom)) {
-      if (mushroom.imageLoading) return;
-      skipBuggedMushroomTrial('explore_visible_mushroom_image_missing', mushroom);
-      return;
-    }
-
-    if (!mushroom.growthComplete) {
-      mushroom.growthFactor = Math.min(mushroom.growthFactor + mushroom.growthSpeed, 1);
-      if (mushroom.growthFactor === 1) {
-        mushroom.growthComplete = true;
-        freezeState = true;
-        activeMushroom = mushroom;
-        mushroomDecisionTimer = 0;
-      }
-    }
-
-    const mushroomScreenX = worldToScreenX(mushroom.x);
-    const mushroomY = mushroom.y;
-
-    const mushroomWidth = 30 + 20 * mushroom.growthFactor;
-    const mushroomHeight = 30 + 20 * mushroom.growthFactor;
-
-    const mushroomImage = mushroom.image;
-
-    ctx.drawImage(
-      mushroomImage,
-      mushroomScreenX - mushroomWidth / 2, mushroomY - mushroomHeight,
-      mushroomWidth, mushroomHeight
-    );
-
-    const charScreenX = getCharacterScreenX();
-
-    if (
-      Math.abs(charScreenX - mushroomScreenX) <= 30 &&
-      Math.abs(character.y + character.height - mushroomY) <= 30
-    ) {
-      showPrompt = true;
-      ctx.fillStyle = '#000';
-      ctx.font = '16px Arial';
-      ctx.fillText('Press E to eat', mushroomScreenX - 40, mushroomY - 50);
-
-      if (keys['e']) {
-        let staminaChange = 0;
-        if (mushroom.value === 'reset') {
-          staminaChange = 'reset';
-          character.hp = 0;
-          ctx.font = '20px Arial';
-          ctx.fillStyle = 'red';
-        } else {
-          const delta = getNumericValue(mushroom.value);
-          character.hp = clampHP(character.hp + delta);
-          staminaChange = delta;
-        }
-
-        if (staminaChange > 0) {
-          const heartMessage = document.createElement('div');
-          heartMessage.style.position = 'fixed';
-          heartMessage.style.top = '50%';
-          heartMessage.style.left = '50%';
-          heartMessage.style.transform = 'translate(-50%, -50%)';
-          heartMessage.style.fontSize = '50px';
-          heartMessage.style.fontWeight = 'bold';
-          heartMessage.style.color = 'red';
-          heartMessage.innerText = '❤️ + ' + staminaChange;
-          heartMessage.style.zIndex = '1000';
-          document.body.appendChild(heartMessage);
-          setTimeout(() => { document.body.removeChild(heartMessage); }, 2000);
-        } else if (staminaChange < 0) {
-          const heartMessage = document.createElement('div');
-          heartMessage.style.position = 'fixed';
-          heartMessage.style.top = '50%';
-          heartMessage.style.left = '50%';
-          heartMessage.style.transform = 'translate(-50%, -50%)';
-          heartMessage.style.fontSize = '50px';
-          heartMessage.style.fontWeight = 'bold';
-          heartMessage.style.color = 'green';
-          heartMessage.innerText = '❤️ ' + staminaChange;
-          heartMessage.style.zIndex = '1000';
-          document.body.appendChild(heartMessage);
-          setTimeout(() => { document.body.removeChild(heartMessage); }, 2000);
-        } else if (staminaChange == 'reset') {
-          const heartMessage = document.createElement('div');
-          heartMessage.style.position = 'fixed';
-          heartMessage.style.top = '50%';
-          heartMessage.style.left = '50%';
-          heartMessage.style.transform = 'translate(-50%, -50%)';
-          heartMessage.style.fontSize = '50px';
-          heartMessage.style.fontWeight = 'bold';
-          heartMessage.style.color = 'green';
-          heartMessage.innerText = 'Toxic!';
-          heartMessage.style.zIndex = '1000';
-          document.body.appendChild(heartMessage);
-          setTimeout(() => { document.body.removeChild(heartMessage); }, 2000);
-        }
-        mushrooms.splice(index, 1);
-      }
-    }
-  });
 }
 
 function handleBlockCollision_canvas4() {
@@ -2078,6 +1722,10 @@ function handleMovement_canvas4() {
 
   // apply wrap
   proposedWorldX = wrapWorldXLeftEdge(proposedWorldX);
+  if (regeneratingMushrooms) {
+    character.worldX = proposedWorldX;
+    return;
+  }
 
   function hitsGroundWall(xWorld, yTop) {
     return groundPlatforms.some(p =>
@@ -2101,7 +1749,8 @@ function handleMovement_canvas4() {
   character.velocityY += gravity;
 
   // 2) resolve mys-box first (can change y/vel and trigger freezes)
-  const _boxCanJump = (typeof drawMysBox === 'function') ? drawMysBox() : false;
+  const _boxCanJump = drawMysBox();
+  if (activeMushroom) return;
 
   // 3) robust ground: use full horizontal overlap (not just feet)
   const xL = character.worldX;
@@ -2153,16 +1802,10 @@ function handleMovement_canvas4() {
   // Legacy screen x cache
   character.x = getCharacterScreenX();
 
-  handleMushroomCollision_canvas4();
 }
 
 function drawMushroomQuestionBox() {
   if (!activeMushroom) return;
-  if (!isRenderableMushroomObject(activeMushroom)) {
-    skipBuggedMushroomTrial('explore_decision_box_image_missing', activeMushroom);
-    return;
-  }
-
   const sz = window.MUSHROOM_DISPLAY_SIZE || 150;  // same as OOO
   const boxMargin = 100;
   const boxTop    = 80;

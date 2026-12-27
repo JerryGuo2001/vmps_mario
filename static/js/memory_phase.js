@@ -11,39 +11,7 @@ let memory_totalQuestions;
 let Memory_debug = true;
 
 let memory_promptMushroom = null; // the mushroom shown in the similarity/old-new prompt
-const MEMORY_IMAGE_LOAD_MAX_ATTEMPTS = 4;
-const MEMORY_IMAGE_LOAD_RETRY_DELAY_MS = 1200;
-
-
-function getMemoryMushroomPreloadStatusBySrc() {
-  return window.MUSHROOM_PRELOAD?.statusBySrc || Object.create(null);
-}
-
-function getMemoryMushroomAssetStatus(src) {
-  const resolved = String(src || '').trim();
-  if (!resolved) return null;
-  return getMemoryMushroomPreloadStatusBySrc()[resolved] || null;
-}
-
-function memoryKnownGoodMushroomSrc(src) {
-  const status = getMemoryMushroomAssetStatus(src);
-  return status?.loadedSrc || src;
-}
-
-function isKnownBadMemoryMushroomSrc(src) {
-  const status = getMemoryMushroomAssetStatus(src);
-  return !!(status && status.ok === false);
-}
-
-function isUsableMemoryMushroomSrc(src) {
-  const status = getMemoryMushroomAssetStatus(src);
-  if (!status) return true;
-  return status.ok === true;
-}
-
-function isRenderableMemoryImage(imgEl) {
-  return !!(imgEl && imgEl.complete && imgEl.naturalWidth > 0);
-}
+let memoryPresentation = 0;
 
 // --- Config: base trials & similarity test toggle ---
 const BASE_MEMORY_TRIALS = 36; // base 36 trials
@@ -247,7 +215,7 @@ function _getSeenTypeSet() {
   const trials = (typeof participantData !== 'undefined' && participantData?.trials) ? participantData.trials : [];
 
   for (const tr of trials) {
-    if (!tr || typeof tr !== 'object') continue;
+    if (!tr || typeof tr !== 'object' || tr.trial_type === 'bugged_trial' || tr.trial_type === 'stimulus_load_error') continue;
     if (tr.trial_type === 'explore_seen' && tr.type_key) {
       seenTypes.add(String(tr.type_key));
       continue;
@@ -269,7 +237,7 @@ function _getSeenImageSet() {
   };
 
   for (const tr of trials) {
-    if (!tr || typeof tr !== 'object') continue;
+    if (!tr || typeof tr !== 'object' || tr.trial_type === 'bugged_trial' || tr.trial_type === 'stimulus_load_error') continue;
 
     // OOO stores all shown images here
     if (Array.isArray(tr.stimulus)) {
@@ -307,7 +275,7 @@ function _getExploreSeenImageSet() {
   const trials = (typeof participantData !== 'undefined' && participantData?.trials) ? participantData.trials : [];
 
   for (const tr of trials) {
-    if (!tr || typeof tr !== 'object') continue;
+    if (!tr || typeof tr !== 'object' || tr.trial_type === 'bugged_trial' || tr.trial_type === 'stimulus_load_error') continue;
     if (tr.trial_type !== 'explore_seen') continue;
 
     const name = _cleanImageName(tr.imagefilename || tr.image || tr.filename);
@@ -324,53 +292,6 @@ function _getExploreSeenImageSet() {
 let aMushrooms = [];   // left mushrooms per trial
 let bMushrooms = [];   // right mushrooms per trial
 let memoryTrials = []; // [{left,right, ...meta}]
-
-function logBuggedMemoryTrial(reason, leftMushroom, rightMushroom, extra = {}) {
-  if (typeof participantData === 'undefined' || !participantData?.trials) return;
-
-  const meta = memoryTrials?.[memory_currentQuestion] || {};
-  participantData.trials.push({
-    id: participantData.id,
-    trial_type: 'bugged_trial',
-    phase: 'memory',
-    bug_reason: reason || 'memory_missing_mushroom_asset',
-    trial_index: memory_currentQuestion,
-    memory_trial_number: memory_currentQuestion + 1,
-    is_extra: meta.is_extra ? 1 : 0,
-    color: meta.color || null,
-    left_image: leftMushroom?.imagefilename || null,
-    right_image: rightMushroom?.imagefilename || null,
-    left_type_key: leftMushroom?.type_key || null,
-    right_type_key: rightMushroom?.type_key || null,
-    time_elapsed: participantData?.startTime ? (performance.now() - participantData.startTime) : null,
-    ...extra,
-  });
-}
-
-function skipBuggedMemoryTrial(reason, leftMushroom, rightMushroom, extra = {}) {
-  const meta = memoryTrials?.[memory_currentQuestion] || null;
-
-  if (!meta?._bugLogged) {
-    if (meta) meta._bugLogged = true;
-    logBuggedMemoryTrial(reason, leftMushroom, rightMushroom, extra);
-  }
-
-  memory_trialStartTime = null;
-  memory_promptStartTime = null;
-  memory_awaitingAnswer = false;
-  memory_chosenMushroom = null;
-  memory_promptMushroom = null;
-  hideChoiceIndicator();
-
-  memory_currentQuestion += 1;
-  updateMemoryProgressBar();
-
-  if (memory_currentQuestion < (memory_totalQuestions || 0)) {
-    Promise.resolve().then(showMushrooms);
-  } else {
-    completeMemory();
-  }
-}
 
 // --- Utility: shuffle ---
 function _shuffle(arr) {
@@ -447,8 +368,6 @@ function _getCatalogPool() {
     if (_isSkyCatalogRow(r)) continue;
     const n = _normalizeMush(r);
     if (!n || !n.imagefilename) continue;
-    const src = memoryImageSrc(n.imagefilename);
-    if (!isUsableMemoryMushroomSrc(src)) continue;
     out.push(n);
   }
   return out;
@@ -759,7 +678,7 @@ function _buildExtraWithinColorTrials_FromMushroomHelper({ lureAnchorCtx, explor
   return extras.slice(0, EXTRA_WITHIN_COLOR_TRIALS_TOTAL);
 }
 
-// ===================== CORE: BUILD TRIALS (36 base + 32 extra, then SHUFFLE ALL 68) =====================
+// ===================== CORE: BUILD TRIALS (36 base + 24 extra, then shuffle) =====================
 async function preloadMushroomPairs() {
   const pool = _getCatalogPool();
   if (pool.length < 2) {
@@ -941,7 +860,7 @@ async function preloadMushroomPairs() {
     exploreSeenImageSet, // already computed above in preloadMushroomPairs()
   });
 
-  // ===================== COMBINE + SHUFFLE ALL TRIALS (68 total) =====================
+  // ===================== COMBINE + SHUFFLE ALL TRIALS =====================
   let combined = baseTrials.concat(extraTrials);
 
   if (Memory_debug) {
@@ -1294,7 +1213,7 @@ function _buildExtraWithinColorTrials({ pool, byType, usedImgSet, perColor, tota
 }
 
 // ========================== IMAGE PRELOADING (MEMORY) ==========================
-const memoryImagePreloadCache = new Map(); // src -> Promise<boolean>
+
 
 function showMemoryLoadingOverlay(msg = 'Loading') {
   let ov = document.getElementById('memoryLoadingOverlay');
@@ -1377,148 +1296,22 @@ function hideMemoryLoadingOverlay() {
   if (ov) ov.remove();
 }
 
-function _preloadOneImage(src, timeoutMs = 15000) {
-  if (!src) return Promise.resolve(false);
-  if (memoryImagePreloadCache.has(src)) return memoryImagePreloadCache.get(src);
+let memorySurfaces = new Map();
 
-  const knownStatus = getMemoryMushroomAssetStatus(src);
-  if (knownStatus) {
-    const knownPromise = Promise.resolve(knownStatus.ok === true);
-    memoryImagePreloadCache.set(src, knownPromise);
-    return knownPromise;
-  }
-
-  const p = _preloadOneImageWithRetry(src, timeoutMs);
-
-  memoryImagePreloadCache.set(src, p);
-  return p;
-}
-
-function memoryImageLoadDelay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function memoryPlusEncodedImageSrc(src) {
-  if (/^data:/i.test(String(src || '').trim())) return src;
-  try {
-    const url = new URL(String(src || ''), window.location.href);
-    url.pathname = url.pathname.replace(/\+/g, '%2B');
-    return url.href;
-  } catch (_) {
-    return String(src || '').replace(/\+/g, '%2B');
-  }
-}
-
-function memoryImageRetrySrc(src, attempt) {
-  if (attempt <= 1) return src;
-  if (/^data:/i.test(String(src || '').trim())) return src;
-  try {
-    const url = new URL(String(src || ''), window.location.href);
-    url.searchParams.set('_mushroom_retry', `${attempt}_${Date.now()}`);
-    return url.href;
-  } catch (_) {
-    const sep = String(src || '').includes('?') ? '&' : '?';
-    return `${src}${sep}_mushroom_retry=${attempt}_${Date.now()}`;
-  }
-}
-
-function memoryImageSrcCandidates(src) {
-  const raw = String(src || '').trim();
-  return Array.from(new Set([raw, memoryPlusEncodedImageSrc(raw)].filter(Boolean)));
-}
-
-function _preloadOneImageAttempt(src, timeoutMs = 15000) {
-  return new Promise((resolve) => {
-    const img = new Image();
-    let done = false;
-
-    const finish = (ok) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(!!ok);
-    };
-
-    const timer = setTimeout(() => {
-      img.src = '';
-      finish(false);
-    }, timeoutMs);
-
-    img.onload = async () => {
-      try { if (img.decode) await img.decode(); } catch (_) {}
-      finish(true);
-    };
-
-    img.onerror = () => finish(false);
-
-    img.src = src;
-  });
-}
-
-async function _preloadOneImageWithRetry(src, timeoutMs = 15000) {
-  const candidates = memoryImageSrcCandidates(src);
-
-  for (let attempt = 1; attempt <= MEMORY_IMAGE_LOAD_MAX_ATTEMPTS; attempt++) {
-    for (const candidateSrc of candidates) {
-      const attemptedSrc = memoryImageRetrySrc(candidateSrc, attempt);
-      const ok = await _preloadOneImageAttempt(attemptedSrc, timeoutMs);
-      if (ok) {
-        if (window.MUSHROOM_PRELOAD?.statusBySrc) {
-          window.MUSHROOM_PRELOAD.statusBySrc[src] = {
-            src,
-            ok: true,
-            loadedSrc: attemptedSrc,
-            recoveredDuringUse: true
-          };
-        }
-        return true;
-      }
-    }
-
-    if (attempt < MEMORY_IMAGE_LOAD_MAX_ATTEMPTS) {
-      await memoryImageLoadDelay(MEMORY_IMAGE_LOAD_RETRY_DELAY_MS * attempt);
-    }
-  }
-
-  if (window.MUSHROOM_PRELOAD?.statusBySrc) {
-    window.MUSHROOM_PRELOAD.statusBySrc[src] = {
-      src,
-      ok: false,
-      attemptedDuringUse: true
-    };
-  }
-  return false;
-}
-
-async function preloadMemoryTrialImages(timeoutPerImageMs = 15000) {
-  const srcs = new Set();
-  for (const tr of (memoryTrials || [])) {
-    if (tr?.left?.imagefilename) srcs.add(memoryImageSrc(tr.left.imagefilename));
-    if (tr?.right?.imagefilename) srcs.add(memoryImageSrc(tr.right.imagefilename));
-  }
-
-  const list = Array.from(srcs);
-  if (list.length === 0) return { okCount: 0, failCount: 0, failedSrcs: [] };
-
-  let okCount = 0;
-  const failed = [];
-  updateMemoryLoadingProgress(0, list.length, 0);
-
-  for (let i = 0; i < list.length; i++) {
-    const ok = await _preloadOneImage(list[i], timeoutPerImageMs);
-    if (ok) okCount++;
-    else failed.push(list[i]);
-    updateMemoryLoadingProgress(i + 1, list.length, failed.length);
-  }
-
-  return { okCount, failCount: failed.length, failedSrcs: failed };
+async function preloadMemoryTrialImages() {
+  const groups = memoryTrials.map(({ left, right }, trialIndex) => ({
+    trialIndex,
+    files: [memoryImageSrc(left.imagefilename), memoryImageSrc(right.imagefilename)]
+  }));
+  memorySurfaces = await prepareStimulusSet('memory', groups, 100, updateMemoryLoadingProgress);
 }
 
 // =========================== INIT & MAIN LOOP ===========================
 async function Memory_initGame() {
-  // Build ALL trials: base 36 + extra 32, then shuffle => 68 total
+  // Build the base and within-color pairs before shuffling.
   await preloadMushroomPairs();
 
+  memoryPresentation++;
   memory_currentQuestion = 0;
   memory_selectedSide = 'middle';
   memory_awaitingAnswer = false;
@@ -1537,24 +1330,10 @@ async function Memory_initGame() {
 
   // HARD PRELOAD all trial images (after shuffling)
   showMemoryLoadingOverlay('Loading');
-  const { okCount, failCount, failedSrcs } = await preloadMemoryTrialImages(15000);
+  await preloadMemoryTrialImages();
   hideMemoryLoadingOverlay();
 
-  if (failCount > 0) {
-    console.warn(`[memory] Image preload failures: ${failCount}`, failedSrcs);
-    if (participantData?.trials) {
-      participantData.trials.push({
-        id: participantData.id,
-        trial_type: 'memory_preload',
-        okCount,
-        failCount,
-        failedSrcs,
-        time_elapsed: performance.now() - participantData.startTime
-      });
-    }
-  }
-
-  Memory_startSelectorPhase();
+  if (!window.sessionForceEnded) await Memory_startSelectorPhase();
 }
 
 async function Memory_startSelectorPhase() {
@@ -1564,59 +1343,29 @@ async function Memory_startSelectorPhase() {
 }
 
 async function showMushrooms() {
+  if (window.sessionForceEnded) return;
+  const presentation = ++memoryPresentation;
+  memory_awaitingAnswer = true;
+  memory_trialStartTime = null;
   const a = aMushrooms[memory_currentQuestion];
   const b = bMushrooms[memory_currentQuestion];
-
-  if (!a || !b) {
-    console.warn('[memory] No mushrooms for trial', memory_currentQuestion, '-> completing memory.');
-    completeMemory();
-    return;
+  const phase = document.getElementById('memorySelectorPhase');
+  phase.style.visibility = 'hidden';
+  for (const [side, item] of [['left', a], ['right', b]]) {
+    const surface = memorySurfaces.get(memoryImageSrc(item.imagefilename));
+    surface.id = side + 'MushroomImg';
+    surface.setAttribute('aria-label', side + ' mushroom');
+    document.getElementById(side + 'MushroomBox').replaceChildren(surface);
   }
-
-  const leftImg = document.getElementById('leftMushroomImg');
-  const rightImg = document.getElementById('rightMushroomImg');
-
-  const leftSrc = memoryImageSrc(a.imagefilename);
-  const rightSrc = memoryImageSrc(b.imagefilename);
-  const leftDisplaySrc = memoryKnownGoodMushroomSrc(leftSrc);
-  const rightDisplaySrc = memoryKnownGoodMushroomSrc(rightSrc);
-  const failedAssets = [leftSrc, rightSrc].filter(isKnownBadMemoryMushroomSrc);
-
-  if (failedAssets.length > 0) {
-    console.warn('[memory] Skipping bugged trial due to failed preloaded asset.', memory_currentQuestion, failedAssets);
-    skipBuggedMemoryTrial('memory_missing_preloaded_mushroom', a, b, {
-      failed_assets: failedAssets,
-    });
-    return;
-  }
-
-  if (leftImg) leftImg.src = leftDisplaySrc;
-  if (rightImg) rightImg.src = rightDisplaySrc;
-
-  try {
-    if (leftImg?.decode) await leftImg.decode();
-    if (rightImg?.decode) await rightImg.decode();
-  } catch (_) {}
-
-  const nonRenderable = [];
-  if (!isRenderableMemoryImage(leftImg)) nonRenderable.push(leftSrc);
-  if (!isRenderableMemoryImage(rightImg)) nonRenderable.push(rightSrc);
-
-  if (nonRenderable.length > 0) {
-    console.warn('[memory] Skipping bugged trial due to non-renderable image.', memory_currentQuestion, nonRenderable);
-    skipBuggedMemoryTrial('memory_non_renderable_mushroom', a, b, {
-      failed_assets: nonRenderable,
-    });
-    return;
-  }
-
   memory_selectedSide = 'middle';
-  memory_trialStartTime = performance.now();
-  memory_awaitingAnswer = false;
-
   hideChoiceIndicator();
   updateSelector();
   updateMemoryProgressBar();
+  await new Promise(requestAnimationFrame);
+  if (presentation !== memoryPresentation || window.sessionForceEnded) return;
+  phase.style.visibility = '';
+  memory_trialStartTime = performance.now();
+  memory_awaitingAnswer = false;
 }
 
 // ========================== PROGRESS BAR ===========================
@@ -1735,7 +1484,7 @@ function animateChoiceIndicator(targetBox, onDone) {
 
 // ========================== KEY HANDLER & CHOICE ===========================
 function Memory_selectorKeyHandler(e) {
-  if (memoryPaused) return;
+  if (memoryPaused || e.repeat || window.sessionForceEnded) return;
   if (memory_awaitingAnswer) return;
 
   if (e.key === 'ArrowLeft') handleMemoryChoice('left');
@@ -1743,7 +1492,7 @@ function Memory_selectorKeyHandler(e) {
 }
 
 function handleMemoryChoice(side) {
-  if (memoryPaused) return;
+  if (memoryPaused || memory_awaitingAnswer || memory_trialStartTime == null || window.sessionForceEnded) return;
 
   const a = aMushrooms[memory_currentQuestion];
   const b = bMushrooms[memory_currentQuestion];
@@ -1768,6 +1517,7 @@ function handleMemoryChoice(side) {
     }
 
     showMemoryTooFastWarning(MEMORY_TOO_FAST_SECONDS).then(() => {
+      if (window.sessionForceEnded) return;
       memoryPaused = false;
       memory_awaitingAnswer = false;
       memory_trialStartTime = performance.now();
@@ -1896,7 +1646,9 @@ function handleMemoryChoice(side) {
     ? document.getElementById('leftMushroomBox')
     : document.getElementById('rightMushroomBox');
 
+  const presentation = memoryPresentation;
   animateChoiceIndicator(targetBox, () => {
+    if (presentation !== memoryPresentation || window.sessionForceEnded) return;
     if (ENABLE_SIMILARITY_TEST) {
       memory_promptMushroom = (Math.random() < 0.5) ? a : b;
       showMemoryChoicePrompt(memory_promptMushroom);
@@ -1907,7 +1659,9 @@ function handleMemoryChoice(side) {
 }
 
 async function proceedToNextMemoryTrial() {
-  memory_awaitingAnswer = false;
+  if (window.sessionForceEnded) return;
+  memory_trialStartTime = null;
+  memory_awaitingAnswer = true;
   memory_chosenMushroom = null;
   memory_promptMushroom = null;
   memory_currentQuestion++;
@@ -1943,6 +1697,7 @@ function handleMemoryResponse(e) {
     }
 
     showMemoryTooFastWarning(MEMORY_TOO_FAST_SECONDS).then(() => {
+      if (window.sessionForceEnded) return;
       memoryPaused = false;
       memory_promptStartTime = performance.now();
     });
@@ -2006,8 +1761,11 @@ function showMemoryChoicePrompt(mushroom) {
   promptDiv.style.textAlign = 'center';
   promptDiv.style.zIndex = '1000';
 
-  const img = document.createElement('img');
-  img.src = memoryKnownGoodMushroomSrc(memoryImageSrc(mushroom.imagefilename));
+  const source = memorySurfaces.get(memoryImageSrc(mushroom.imagefilename));
+  const img = document.createElement('canvas');
+  img.width = source.width;
+  img.height = source.height;
+  img.getContext('2d').drawImage(source, 0, 0);
   img.style.width = '80px';
   promptDiv.appendChild(img);
 
@@ -2023,6 +1781,12 @@ function showMemoryChoicePrompt(mushroom) {
 
 // ========================== CLEANUP & NEXT PHASE ===========================
 function completeMemory() {
+  memoryPresentation++;
+  document.getElementById('leftMushroomBox').replaceChildren();
+  document.getElementById('rightMushroomBox').replaceChildren();
+  memorySurfaces.clear();
+  memory_trialStartTime = null;
+  memory_awaitingAnswer = true;
   window.removeEventListener('keydown', Memory_selectorKeyHandler);
   window.removeEventListener('keydown', handleMemoryResponse);
 

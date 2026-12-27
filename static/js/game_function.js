@@ -33,6 +33,16 @@ const DOOR_IMAGE_SOURCES = {
     cave: 'TexturePack/caveDoor.png'
 };
 
+const doorSurfaces = {};
+const doorWidth = 70;
+const doorHeight = 75;
+
+function prepareDoorImages() {
+    for (const [type, src] of Object.entries(DOOR_IMAGE_SOURCES)) {
+        doorSurfaces[type] = renderStimulus(doorImages[type], src, doorWidth, doorHeight);
+    }
+}
+
 function startDoorImageLoads() {
     Object.entries(DOOR_IMAGE_SOURCES).forEach(([type, src]) => {
         const img = doorImages[type];
@@ -55,7 +65,11 @@ window.startDoorImageLoads = startDoorImageLoads;
 window.getDoorImagePreloadEntries = getDoorImagePreloadEntries;
 
 async function enterRoomFromDoor(chosenRoom, chosenSide) {
-    if (!chosenRoom) return;
+    if (!chosenRoom || regeneratingMushrooms || window.sessionForceEnded) return;
+    // Consume before the first await. One animation frame may run multiple physics steps.
+    keys.e = false;
+    const now = performance.now();
+    const rt = roomChoiceStartTime == null ? null : now - roomChoiceStartTime;
 
     // Set chosen room first
     env_deter = chosenRoom;
@@ -76,14 +90,10 @@ async function enterRoomFromDoor(chosenRoom, chosenSide) {
         groundPlatforms = generateGroundPlatforms(worldWidth, 200, 400);
     }
     mushrooms = await generateMushroom(5);
+    if (window.sessionForceEnded) return;
     handleTextInteraction_canvas4();
 
-    // consume key to avoid double-fire across frames
-    keys['e'] = false;
-
-    // Log room choice (record all offered doors)
-    const rt = roomChoiceStartTime ? (performance.now() - roomChoiceStartTime) : null;
-    const timeElapsed = participantData?.startTime ? (performance.now() - participantData.startTime) : null;
+    const timeElapsed = participantData?.startTime != null ? now - participantData.startTime : null;
 
     if (typeof participantData !== 'undefined' && participantData?.trials) {
         participantData.trials.push({
@@ -157,11 +167,9 @@ async function drawObstacles() {
             }
 
             doorsAssigned = true;
-            roomChoiceStartTime = performance.now(); // Start timer now
+            roomChoiceStartTime = null;
         }
 
-        const doorWidth = 70;
-        const doorHeight = 75;
         const doorY = canvas.height * 0.8 - doorHeight + 5;
 
         // 3-door layout: left / center(back) / right
@@ -169,21 +177,10 @@ async function drawObstacles() {
         const backX   = canvas.width * 0.50 - doorWidth / 2;  // NEW center door
         const rightX  = canvas.width * 0.80 - doorWidth / 2;
 
-        // Draw left door
-        if (leftDoorType && doorImages[leftDoorType]?.complete && doorImages[leftDoorType].naturalWidth > 0) {
-            ctx.drawImage(doorImages[leftDoorType], leftX, doorY, doorWidth, doorHeight);
-        }
-
-        // Draw back door (center) if available
-        if (backDoorType && doorImages[backDoorType]?.complete && doorImages[backDoorType].naturalWidth > 0) {
-            ctx.drawImage(doorImages[backDoorType], backX, doorY, doorWidth, doorHeight);
-
-        }
-
-        // Draw right door
-        if (rightDoorType && doorImages[rightDoorType]?.complete && doorImages[rightDoorType].naturalWidth > 0) {
-            ctx.drawImage(doorImages[rightDoorType], rightX, doorY, doorWidth, doorHeight);
-        }
+        if (leftDoorType) ctx.drawImage(doorSurfaces[leftDoorType], leftX, doorY);
+        if (backDoorType) ctx.drawImage(doorSurfaces[backDoorType], backX, doorY);
+        if (rightDoorType) ctx.drawImage(doorSurfaces[rightDoorType], rightX, doorY);
+        if (roomChoiceStartTime === null) roomChoiceStartTime = performance.now();
 
         // Helper for overlap check
         function touchingDoor(x, y, w, h) {
@@ -313,13 +310,31 @@ function getRandomColor() {
 }
 
 function handleKeyDown(e) {
-    keys[e.key] = true;
+    if (window.sessionForceEnded) return;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    // A held arrow can resume movement after a prompt. Decisions and room
+    // changes require a fresh keypress.
+    if (e.repeat && !key.startsWith('Arrow')) return;
+    if (regeneratingMushrooms && !key.startsWith('Arrow')) return;
+    if (activeMushroom && (key === 'e' || key === 'q')) {
+        // Record the first press even if keyup arrives before the next frame.
+        if (mushroomDecisionStartTime !== null && !activeMushroom.response) {
+            activeMushroom.response = { key, time: performance.now() };
+        }
+        return;
+    }
+    keys[key] = true;
+}
+
+function clearExploreKeys() {
+    keys = {};
 }
 
 
 // Handle Key Up
 function handleKeyUp(e) {
-    keys[e.key] = false;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    keys[key] = false;
 }
 
 // Control the time for the hunger effect
@@ -331,12 +346,13 @@ async function hungry() {
         if (!hungerInterval) {
             hungerCountdown = 10;
             hungerInterval = setInterval(async () => {
-                if (currentCanvas !== 4) {
+                if (!gameRunning || currentCanvas !== 4) {
                     clearInterval(hungerInterval);
                     hungerInterval = null;
                     return;
                 }
 
+                if (regeneratingMushrooms) return;
                 if (hungerCountdown > 0) {
                     hungerCountdown--;
                 } else {

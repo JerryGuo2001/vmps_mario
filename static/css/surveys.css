@@ -1,0 +1,160 @@
+/* Match the existing post-task survey overlays. */
+.rating-survey {
+    position: fixed;
+    inset: 0;
+    z-index: 99000;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 40px 16px;
+    color: #1f2328;
+    background: #f3e9c6;
+    font: 14px/1.45 system-ui, sans-serif;
+    accent-color: #1f6feb;
+}
+
+.rating-card {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 26px 28px;
+    border: 1px solid #e4d8ae;
+    border-radius: 16px;
+    background: white;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.10);
+}
+
+.rating-card header, .rating-card footer {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    color: #5a5f66;
+    font-size: 13px;
+}
+
+.rating-card h2 {
+    margin: 0;
+    font-size: 24px;
+    color: #1f2328;
+    outline: none;
+}
+
+.rating-title {
+    padding: 8px 0 16px;
+    color: #5a5f66;
+    border-bottom: 1px solid #efe7c9;
+}
+
+.rating-card h3 {
+    margin: 16px 0 0;
+    font-size: 18px;
+}
+
+.rating-card p {
+    margin: 10px 0;
+}
+
+.rating-card p:last-of-type {
+    font-weight: 600;
+}
+
+.rating-examples {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin: 16px 0;
+}
+
+.rating-examples input {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin-top: 4px;
+    padding: 10px;
+    border: 1px solid #d4c79d;
+    border-radius: 10px;
+    font: inherit;
+}
+
+.rating-question {
+    min-width: 0;
+    border: 1px solid #efe7c9;
+    border-radius: 14px;
+    margin: 14px 0;
+    padding: 12px 14px;
+    background: #fffcf1;
+}
+
+.rating-question legend {
+    float: left;
+    width: 100%;
+    padding: 0 0 10px;
+    font-weight: 700;
+}
+
+.rating-options {
+    clear: both;
+    display: flex;
+    gap: 8px;
+}
+
+.rating-options label {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 42px;
+    padding: 0 6px;
+    border: 1px solid #e7debf;
+    border-radius: 10px;
+    background: white;
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.rating-options input {
+    margin: 0;
+}
+
+.rating-options label:hover {
+    border-color: #bdae74;
+}
+
+.rating-options label:has(:checked) {
+    background: #fff3c8;
+    border-color: #ab9141;
+}
+
+.rating-options label:focus-within, .rating-examples input:focus {
+    outline: 2px solid #1f6feb;
+}
+
+.rating-card footer {
+    justify-content: flex-end;
+    margin-top: 22px;
+}
+
+.rating-card button {
+    padding: 12px 18px;
+    border-radius: 12px;
+    background: #1f6feb;
+    font-weight: 600;
+}
+
+.rating-card .rating-back {
+    color: #1f2328;
+    background: #f4f4f4;
+}
+
+@media (max-width: 840px) {
+    .rating-survey { padding: 16px 10px; }
+    .rating-card { padding: 18px 14px; }
+    .rating-options label { flex-direction: column; text-align: center; padding: 8px 4px; }
+}
+
+@media (max-width: 620px) {
+    .rating-examples { grid-template-columns: 1fr; }
+    .rating-options:has(label:nth-child(3)) { flex-direction: column; }
+    .rating-options label { flex-direction: row; padding: 2px 4px; }
+}

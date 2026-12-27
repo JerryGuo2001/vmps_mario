@@ -1,4 +1,4 @@
-// ===== Odd_One_Out_Phase.js (lazy OOO, 72-type / 56-trial fresh-regeneration design) =====
+// ===== Odd_One_Out_Phase.js =====
 
 let currentTrialOOO, trialsOOO;  // trialsOOO will store indices into OOOTrials
 let typeOOO = 0;
@@ -15,71 +15,8 @@ if (OOO_debug==true){
 
 // ========================== OOO PRELOAD ===========================
 
-// Toggle if you ever want to skip during debugging
-const OOO_PRELOAD_BEFORE_START = true;
-
-// Concurrency for faster preload without flooding browser/network
-const OOO_PRELOAD_CONCURRENCY = 3;
-
-
-function getOOOPreloadStatusBySrc() {
-  return window.MUSHROOM_PRELOAD?.statusBySrc || Object.create(null);
-}
-
-function getOOOAssetStatus(src) {
-  const resolved = String(src || '').trim();
-  if (!resolved) return null;
-  return getOOOPreloadStatusBySrc()[resolved] || null;
-}
-
-function isKnownBadOOOAsset(src) {
-  const status = getOOOAssetStatus(src);
-  return !!(status && status.ok === false);
-}
-
-function isRenderableOOOImage(imgEl) {
-  return !!(imgEl && imgEl.complete && imgEl.naturalWidth > 0);
-}
-
-function logOOOBuggedTrial(reason, tripletIdx, extra = {}) {
-  if (typeof participantData === 'undefined' || !participantData?.trials) return;
-
-  const meta = (typeof window.getOOOMeta === 'function') ? window.getOOOMeta(tripletIdx) : null;
-  const filenames = [meta?.a?.filename, meta?.b?.filename, meta?.c?.filename].filter(Boolean);
-
-  participantData.trials.push({
-    id: participantData.id,
-    trial_type: 'bugged_trial',
-    phase: 'odd_one_out',
-    bug_reason: reason || 'ooo_missing_mushroom_asset',
-    trial_index: currentTrialOOO,
-    ooo_trial_number: currentTrialOOO + 1,
-    ooo_triplet_index: tripletIdx,
-    stimulus: filenames,
-    type_ids: Array.isArray(meta?.type_ids) ? meta.type_ids.slice() : null,
-    balance_class: meta?.balance_class || null,
-    time_elapsed: participantData?.startTime ? (performance.now() - participantData.startTime) : null,
-    ...extra
-  });
-}
-
-function advancePastBuggedOOOTrial(reason, tripletIdx, extra = {}) {
-  const meta = (typeof window.getOOOMeta === 'function') ? window.getOOOMeta(tripletIdx) : null;
-
-  if (!meta?._bugLogged) {
-    if (meta) meta._bugLogged = true;
-    logOOOBuggedTrial(reason, tripletIdx, extra);
-  }
-
-  trialStartTimeOOO = null;
-  currentTrialOOO += 1;
-
-  if (currentTrialOOO < (trialsOOO?.length || 0)) {
-    Promise.resolve().then(showTrialOOO);
-  } else {
-    finishTaskOOO();
-  }
-}
+let oooSurfaces = new Map();
+let oooPresentation = 0;
 
 function ensureOOOPreloadUI(container, totalToLoad) {
   let wrap = document.getElementById('oooPreloadContainer');
@@ -143,109 +80,21 @@ function removeOOOPreloadUI() {
   if (wrap) wrap.remove();
 }
 
-// Ensure an image is fully ready + decoded (best effort)
-function waitForImageReady(imgEl) {
-  return new Promise((resolve) => {
-    if (!imgEl) return resolve();
-
-    const finish = async () => {
-      try {
-        // decode() avoids first-paint decode stutter in many browsers
-        if (typeof imgEl.decode === 'function') {
-          await imgEl.decode();
-        }
-      } catch (_) {
-        // decode can reject for cached/cross-origin edge cases; ignore
-      }
-      resolve();
-    };
-
-    if (imgEl.complete && imgEl.naturalWidth > 0) {
-      finish();
-      return;
-    }
-
-    const onLoad = () => {
-      cleanup();
-      finish();
-    };
-    const onError = () => {
-      cleanup();
-      resolve(); // don't block forever on one broken image
-    };
-    const cleanup = () => {
-      imgEl.removeEventListener('load', onLoad);
-      imgEl.removeEventListener('error', onError);
-    };
-
-    imgEl.addEventListener('load', onLoad, { once: true });
-    imgEl.addEventListener('error', onError, { once: true });
-  });
-}
-
-// Preload all selected OOO trials through your existing lazy API cache
+// Prepare the whole randomized block before enabling its response keys.
 async function preloadOOOTrials(trialIndices) {
-  if (!OOO_PRELOAD_BEFORE_START) return;
-  if (!Array.isArray(trialIndices) || trialIndices.length === 0) return;
-
-  const container = document.getElementById('oddOneOutTaskDiv') || document.body;
-  ensureOOOPreloadUI(container, trialIndices.length);
-
-  let done = 0;
-
-  // Track already-decoded images by src/filename to avoid duplicate work
-  const seenImages = new Set();
-
-  async function loadOne(tripletIdx) {
-    try {
-      const meta = (typeof window.getOOOMeta === 'function') ? window.getOOOMeta(tripletIdx) : null;
-      const filenames = [meta?.a?.filename, meta?.b?.filename, meta?.c?.filename].filter(Boolean);
-
-      if (filenames.some(isKnownBadOOOAsset)) {
-        return;
-      }
-
-      const trial = await window.getOOOTrial(tripletIdx);
-      if (trial) {
-        const arr = [trial.a, trial.b, trial.c];
-        for (const m of arr) {
-          if (!m || !m.image) continue;
-          const key = m.filename || m.image.src;
-          if (!seenImages.has(key)) {
-            seenImages.add(key);
-            await waitForImageReady(m.image);
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('[OOO preload] Failed trial', tripletIdx, err);
-      // Continue; don't hard-fail preload if one trial errors
-    } finally {
-      done += 1;
-      updateOOOPreloadUI(done, trialIndices.length);
-    }
-  }
-
-  // Concurrency-limited worker pool
-  let next = 0;
-  const workers = Array.from(
-    { length: Math.min(OOO_PRELOAD_CONCURRENCY, trialIndices.length) },
-    async () => {
-      while (next < trialIndices.length) {
-        const idx = trialIndices[next++];
-        await loadOne(idx);
-      }
-    }
-  );
-
-  await Promise.all(workers);
-
-  // brief visual completion (optional)
-  updateOOOPreloadUI(trialIndices.length, trialIndices.length);
+  const groups = trialIndices.map((idx, i) => {
+    const { a, b, c } = window.getOOOMeta(idx);
+    return { trialIndex: i + 1, files: [a, b, c].map(m => resolveImgSrc(m.filename)) };
+  });
+  ensureOOOPreloadUI(document.getElementById('oddOneOutTaskDiv'), groups.length);
+  oooSurfaces = await prepareStimulusSet('odd_one_out', groups, 150, updateOOOPreloadUI);
   removeOOOPreloadUI();
 }
 
 async function initTaskOOO() {
+  if (window.sessionForceEnded) return;
+  oooPresentation++;
+  trialStartTimeOOO = null;
   currentTrialOOO = 0;
   trialsOOO = [];
 
@@ -257,9 +106,8 @@ async function initTaskOOO() {
 
   // Ensure the new mushroom.js globals exist
   if (typeof window.getOOOCount !== 'function' ||
-      typeof window.getOOOTrial !== 'function' ||
-      typeof window.prefetchOOO !== 'function') {
-    console.error('[OOO] mushroom.js lazy API not found. Make sure mushroom.js (OOO section) is loaded before this file.');
+      typeof window.getOOOMeta !== 'function') {
+    console.error('[OOO] mushroom.js API not found. Make sure mushroom.js (OOO section) is loaded before this file.');
     alert('Internal error: OOO module not ready. Please reload.');
     return;
   }
@@ -269,7 +117,7 @@ async function initTaskOOO() {
     await window.buildSetAForOOO({ forceRebuild: true });
   }
 
-  const total = window.getOOOCount();  // should be 56
+  const total = window.getOOOCount();
   if (!total || total <= 0) {
     console.warn('[OOO] No OOO triplets prepared (meta).');
     alert('No OOO stimuli available. Check catalog.');
@@ -305,6 +153,7 @@ async function initTaskOOO() {
 
   // -------- PRELOAD BEFORE START --------
   await preloadOOOTrials(trialsOOO);
+  if (window.sessionForceEnded) return;
 
   // Build task UI AFTER preload is done
   containerOOO.innerHTML = '';
@@ -403,6 +252,9 @@ function showOOOTooFastWarning(seconds = 5) {
 
 
 async function showTrialOOO() {
+  if (window.sessionForceEnded) return;
+  const presentation = ++oooPresentation;
+  trialStartTimeOOO = null;
   const imgContainerOOO = document.getElementById('imageContainerOOO');
   if (!imgContainerOOO) return;
 
@@ -413,83 +265,30 @@ async function showTrialOOO() {
 
   updateOOOProgressBar();
 
-  const tripletIdx = trialsOOO[currentTrialOOO];
-  const meta = (typeof window.getOOOMeta === 'function') ? window.getOOOMeta(tripletIdx) : null;
-  const expectedFiles = [meta?.a?.filename, meta?.b?.filename, meta?.c?.filename].filter(Boolean);
-  imgContainerOOO.innerHTML = '';
-
-  if (expectedFiles.some(isKnownBadOOOAsset)) {
-    console.warn('[OOO] Skipping bugged trial due to failed preloaded asset.', tripletIdx, expectedFiles);
-    advancePastBuggedOOOTrial('ooo_missing_preloaded_mushroom', tripletIdx, {
-      stimulus: expectedFiles,
-      failed_assets: expectedFiles.filter(isKnownBadOOOAsset),
-    });
-    return;
+  const { a, b, c } = window.getOOOMeta(trialsOOO[currentTrialOOO]);
+  const order = [a, b, c];
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
   }
-
-  let trial = null;
-  try {
-    trial = await window.getOOOTrial(tripletIdx);
-  } catch (err) {
-    console.warn('[OOO] Failed to materialize trial at index', tripletIdx, err);
-    advancePastBuggedOOOTrial('ooo_failed_to_materialize_trial', tripletIdx, {
-      stimulus: expectedFiles,
-      error_message: err?.message || String(err || 'unknown_error'),
-    });
-    return;
-  }
-
-  if (!trial) {
-    console.warn('[OOO] Failed to load trial at index', tripletIdx);
-    advancePastBuggedOOOTrial('ooo_null_trial', tripletIdx, { stimulus: expectedFiles });
-    return;
-  }
-
-  const trialImages = [trial?.a?.image, trial?.b?.image, trial?.c?.image];
-  const missingRenderables = expectedFiles.filter((_, idx) => !isRenderableOOOImage(trialImages[idx]));
-  if (missingRenderables.length > 0) {
-    console.warn('[OOO] Skipping bugged trial due to non-renderable image.', tripletIdx, missingRenderables);
-    advancePastBuggedOOOTrial('ooo_non_renderable_mushroom', tripletIdx, {
-      stimulus: expectedFiles,
-      failed_assets: missingRenderables,
-    });
-    return;
-  }
-
-  console.log('[OOO trial]', {
-    tripletIdx,
-    balance_class: trial.balance_class,
-    type_ids: trial.type_ids,
-    filenames: [trial.a.filename, trial.b.filename, trial.c.filename],
-    stems_caps: [
-      [trial.a.stem, trial.a.cap],
-      [trial.b.stem, trial.b.cap],
-      [trial.c.stem, trial.c.cap],
-    ]
-  });
-
-  const order = [trial.a, trial.b, trial.c].sort(() => Math.random() - 0.5);
-
-  for (const m of order) {
-    const img = document.createElement('img');
-    img.src = m.image.src;
-    img.style.width = '150px';
-    img.alt = `${m.color}-${m.stem}-${m.cap}`;
-    img.dataset.filename = m.filename;
-    imgContainerOOO.appendChild(img);
-  }
+  await new Promise(requestAnimationFrame);
+  if (presentation !== oooPresentation || window.sessionForceEnded) return;
+  imgContainerOOO.replaceChildren(...order.map(m => {
+    const surface = oooSurfaces.get(resolveImgSrc(m.filename));
+    surface.setAttribute('aria-label', `${m.color}-${m.stem}-${m.cap}`);
+    surface.dataset.filename = m.filename;
+    return surface;
+  }));
 
   const stimulusImages = order.map(m => m.filename);
   imgContainerOOO.dataset.stimulus = JSON.stringify(stimulusImages);
-
-  window.prefetchOOO(tripletIdx, 2);
 
   trialStartTimeOOO = performance.now();
 }
 
 function handleKeyPressOOO(event) {
   if (!['1', '2', '3'].includes(event.key)) return;
-  if (oooPaused) return;
+  if (oooPaused || event.repeat || window.sessionForceEnded) return;
   if (trialStartTimeOOO == null) return;
 
   const rt = performance.now() - trialStartTimeOOO;
@@ -502,6 +301,8 @@ function handleKeyPressOOO(event) {
       id: participantData.id,
       trial_index: (currentTrialOOO + 1),
       trial_type: 'odd_one_out',
+      ooo_block: typeOOO + 1,
+      ooo_triplet_index: trialsOOO[currentTrialOOO],
       event: 'too_fast',
       rt: rt,
       threshold_ms: OOO_TOO_FAST_MS,
@@ -509,6 +310,7 @@ function handleKeyPressOOO(event) {
     });
 
     showOOOTooFastWarning(5).then(() => {
+      if (window.sessionForceEnded) return;
       oooPaused = false;
       trialStartTimeOOO = performance.now();
     });
@@ -535,6 +337,8 @@ function handleKeyPressOOO(event) {
     id: participantData.id,
     trial_index: (currentTrialOOO + 1),
     trial_type: 'odd_one_out',
+    ooo_block: typeOOO + 1,
+    ooo_triplet_index: trialsOOO[currentTrialOOO],
     stimulus: stimulusImages,
     chosen_image: chosenImage,
     response: event.key,
@@ -554,8 +358,12 @@ function handleKeyPressOOO(event) {
 
 
 function finishTaskOOO() {
+  if (window.sessionForceEnded) return;
+  oooPresentation++;
   const taskDivOOO = document.getElementById('oddOneOutTaskDiv');
   if (taskDivOOO) taskDivOOO.style.display = 'none';
+  document.getElementById('imageContainerOOO')?.replaceChildren();
+  oooSurfaces.clear();
 
   const oooProg = document.getElementById('oooProgressContainer');
   if (oooProg) oooProg.style.display = 'none';
@@ -570,18 +378,22 @@ function finishTaskOOO() {
     startExplore()
     typeOOO++;
   } else if (typeOOO === 1) {
-    if (typeof window.startPostSurvey === 'function') {
-      startBISBASSurvey(() => {
-        startNeedForCognitionSurvey(() => {
-          startFiveDCRSurvey(() => {
-            startColorBlindSurvey(() => {
-              window.startPostSurvey();
-            })
-          })
-        })
-      })
+    const surveys = [
+      window.startMASQSurvey,
+      window.startDARSSurvey,
+      window.startQUIC5Survey,
+      window.startFiveDCRSurvey,
+      window.startColorBlindSurvey
+    ];
+    if (surveys.every(start => typeof start === 'function') && typeof window.startPostSurvey === 'function') {
+      let index = 0;
+      function nextSurvey() {
+        if (index === surveys.length) return window.startPostSurvey();
+        surveys[index++](nextSurvey);
+      }
+      nextSurvey();
     } else {
-      console.error('[OOO] startPostSurvey() not found. Make sure PostSurvey.js is loaded.');
+      console.error('[OOO] A post-task survey script failed to load.');
       alert('Internal error: post-survey not ready. Please contact the researcher.');
 
       const id = participantData.id || 'unknown';

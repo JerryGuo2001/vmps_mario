@@ -39,79 +39,54 @@ function TRIALS_FILE_KEY(id) {
 // ===============================
 //   EXISTENCE / RESUME HELPERS
 // ===============================
+// Bound network waits and retry transient failures with the same file key
+// and body. Do not treat an unavailable server as an unused participant ID.
+async function runsheetRequest(url, options, timeoutMs) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, { ...options, signal: controller.signal });
+      const transient = [408, 429].includes(response.status) || response.status >= 500;
+      if (!transient || attempt === 2) return response;
+    } catch (error) {
+      if (attempt === 2) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt));
+  }
+}
+
 async function fileExistsOnServer(key) {
   if (SAVE_MODE !== "vercel" || !key) return false;
-
-  try {
-    const res = await fetch(`${RUNSHEET_GET_URL(key, true)}&_ts=${Date.now()}`, {
-      method: "GET",
-      cache: "no-store",
-    });
-
-    if (res.status === 200) return true;
-    if (res.status === 404) return false;
-
-    const txt = await res.text().catch(() => "");
-    console.warn(`[data_save] exists check unexpected status for "${key}":`, res.status, txt);
-    return false;
-  } catch (err) {
-    console.warn(`[data_save] exists check failed for "${key}":`, err);
-    return false;
-  }
+  const url = RUNSHEET_GET_URL(key, true);
+  const res = await runsheetRequest(url, { method: "GET", cache: "no-store" }, 8000);
+  if (res.status === 200) return true;
+  if (res.status === 404) return false;
+  throw new Error(`Could not verify session (HTTP ${res.status})`);
 }
 
 async function participantHasCompletedSurvey(id) {
-  if (!id || SAVE_MODE !== "vercel") return false;
-
-  try {
-    if (await fileExistsOnServer(SURVEY_FILE_KEY(id))) return true;
-    return false;
-  } catch (err) {
-    console.warn("[data_save] Unable to verify existing survey file:", err);
-    return false;
-  }
+  return !!id && fileExistsOnServer(SURVEY_FILE_KEY(id));
 }
 
 async function participantHasBlockedSession(id) {
-  if (!id || SAVE_MODE !== "vercel") return false;
-
-  try {
-    if (await fileExistsOnServer(SURVEY_FILE_KEY(id))) return true;
-    if (await fileExistsOnServer(CLOSED_FILE_KEY(id))) return true;
-    if (await fileExistsOnServer(START_FILE_KEY(id))) return true;
-    return false;
-  } catch (err) {
-    console.warn("[data_save] Unable to verify blocked session state:", err);
-    return false;
-  }
+  return (await checkAndMaybeResume(id)) !== "none";
 }
 
 async function checkAndMaybeResume(id) {
   if (!id || SAVE_MODE !== "vercel") return "none";
-
-  try {
-    if (await fileExistsOnServer(SURVEY_FILE_KEY(id))) return "completed";
-    if (await fileExistsOnServer(CLOSED_FILE_KEY(id))) return "closed";
-    if (await fileExistsOnServer(START_FILE_KEY(id))) return "started";
-
-    if (await fileExistsOnServer(TRIALS_FILE_KEY(id))) return "started";
-    if (await fileExistsOnServer(RUNSHEET_KEY(id, "participant_data"))) return "started";
-
-    return "none";
-  } catch (err) {
-    console.warn("[data_save] Resume check failed:", err);
-    return "none";
-  }
+  if (await participantHasCompletedSurvey(id)) return "completed";
+  if (await fileExistsOnServer(CLOSED_FILE_KEY(id))) return "closed";
+  if (await fileExistsOnServer(START_FILE_KEY(id))) return "started";
+  if (await fileExistsOnServer(TRIALS_FILE_KEY(id))) return "started";
+  if (await fileExistsOnServer(RUNSHEET_KEY(id, "participant_data"))) return "started";
+  return "none";
 }
 
 function buildSessionMarkerCSV(row) {
-  const headers = Object.keys(row || {});
-  if (!headers.length) return null;
-
-  return [
-    headers.join(","),
-    headers.map((h) => JSON.stringify(row[h] ?? "")).join(",")
-  ].join("\r\n");
+  return buildTrialsCSVString([row], row.id);
 }
 
 async function saveStartMarkerCSV(id) {
@@ -129,7 +104,7 @@ async function saveStartMarkerCSV(id) {
 }
 
 // Save a tiny marker file so the same participant ID cannot restart.
-async function saveForceQuitMarkerCSV(id, reason = "inactive_15min") {
+async function saveForceQuitMarkerCSV(id, reason = "inactive_5min") {
   if (!id) return null;
 
   const csvString = buildSessionMarkerCSV({
@@ -163,17 +138,13 @@ async function uploadCSVStringToVercel(csvString, filename) {
   const formData = new FormData();
   formData.append("file", blob, filename);
 
-  const res = await fetch(RUNSHEET_UPLOAD_URL(filename), {
+  const res = await runsheetRequest(RUNSHEET_UPLOAD_URL(filename), {
     method: "POST",
     body: formData,
-  });
+  }, 30000);
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Upload failed (${res.status}): ${text || res.statusText}`);
-  }
-
-  return await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Upload failed (HTTP ${res.status})`);
+  return { status: res.status };
 }
 
 async function saveCSVString(csvString, filename) {
@@ -201,10 +172,16 @@ let participantData = {
 // ===============================
 //   TRIAL CSV
 // ===============================
-function buildTrialsCSVString(data) {
+function buildTrialsCSVString(data, participantId = participantData.id) {
   if (!data || !data.length) return null;
 
-  const replacer = (key, value) => (value === null ? "" : value);
+  // CSV quotes are doubled, including in written answers and embedded JSON.
+  const csvCell = value => {
+    if (value == null) return "";
+    if (typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    return '"' + text.replace(/"/g, '""') + '"';
+  };
 
   const flatten = (obj) => {
     const flat = {};
@@ -222,7 +199,7 @@ function buildTrialsCSVString(data) {
         flat[key] = value;
       }
     }
-    flat["id"] = participantData.id;
+    flat["id"] = participantId;
     return flat;
   };
 
@@ -235,7 +212,7 @@ function buildTrialsCSVString(data) {
   const csv = [
     headers.join(","),
     ...flattenedData.map((row) =>
-      headers.map((field) => JSON.stringify(row[field], replacer)).join(",")
+      headers.map((field) => csvCell(row[field])).join(",")
     ),
   ].join("\r\n");
 
@@ -244,20 +221,10 @@ function buildTrialsCSVString(data) {
 
 async function saveParticipantTrialsCSV(data, filename = null) {
   const csvString = buildTrialsCSVString(data);
-  if (!csvString) return;
-
+  if (!csvString) throw new Error("No trials to save.");
   const finalName = filename || RUNSHEET_KEY(participantData.id, "participant_data");
-  try {
-    const out = await saveCSVString(csvString, finalName);
-    console.log("Saved trials CSV:", out);
-    return out;
-  } catch (err) {
-    console.error("Save failed:", err);
-    alert("Save failed: " + err.message);
-    throw err;
-  }
+  return saveCSVString(csvString, finalName);
 }
-
 
 // ===============================
 //   MUSHROOM SET CSV

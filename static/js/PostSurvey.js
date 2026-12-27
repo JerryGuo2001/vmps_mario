@@ -1,7 +1,7 @@
 // ========================== PostSurvey.js ==========================
 // Multi-page post-survey:
 //  - Pages 1–8: “Build the best mushroom” per color (stem + cap sliders + live nearest-image preview)
-//  - Page 9: demographics + gaming questions
+//  - Page 9: demographics and health history
 //  - Page 10: your existing final survey (enjoyment/difficulty/strategy + color rank + room rank)
 // Writes into participantData.postSurvey and participantData.trials, then downloads CSVs.
 
@@ -39,13 +39,28 @@
     { name: "cave", imgSrc: "TexturePack/caveDoor.png" }
   ];
 
-  const GAME_FREQUENCY_OPTIONS = ["Never", "Rarely", "Sometimes", "Often", "Always"];
-  const GAMER_IDENTITY_OPTIONS = [
-    "Strongly disagree",
-    "Disagree",
-    "Neutral",
-    "Agree",
-    "Strongly agree"
+  const HEALTH_OPTIONS = ["Yes", "No", "Not sure", "Prefer not to answer"];
+  const DEMOGRAPHIC_CHOICES = [
+    {
+      name: "sex",
+      label: "2) What is your sex?",
+      options: ["Female", "Male", "Intersex", "Prefer not to answer"]
+    },
+    {
+      name: "colorblindness",
+      label: "3) Are you colorblind?",
+      options: HEALTH_OPTIONS
+    },
+    {
+      name: "head_neurological_injury",
+      label: "4) Have you ever had a head injury or a neurological injury?",
+      options: HEALTH_OPTIONS
+    },
+    {
+      name: "major_psychiatric_disorder",
+      label: "5) Have you ever been diagnosed with a major psychiatric disorder?",
+      options: HEALTH_OPTIONS
+    }
   ];
 
   // Style tokens
@@ -95,7 +110,7 @@
   // Builder data: color -> selection object
   const _builderData = Object.create(null);
 
-  // Demographics / gaming data
+  // Demographics and health history
   let _demographicsData = null;
 
   // -------------------- Entry --------------------
@@ -206,46 +221,40 @@
     overlay.scrollTop = 0;
   }
 
+  // Once submitted, keep one immutable set of responses for both files.
+  // A retry resumes at the first unsaved file. The survey file marks completion.
+  let finalSubmitted = false;
+  let saving = false;
+  let trialsSaved = false;
+  let completed = false;
+
   async function finishAndSaveAllData() {
-    const thanks = document.getElementById("thankyou");
-    if (thanks) thanks.style.display = "none";
-
-    const id = participantData?.id || "unknown";
-
-    const hasNewTrialSaver = (typeof saveParticipantTrialsCSV === "function");
-    const hasNewGenericSaver = (typeof saveCSVString === "function");
-    const hasOldDownloader = (typeof downloadCSV === "function");
+    if (!finalSubmitted || saving || completed || window.sessionForceEnded) return;
+    saving = true;
+    disarmIdleSessionTimeout();
+    const status = document.getElementById("surveySaveStatus");
+    const retry = document.getElementById("surveySaveRetry");
+    retry.hidden = true;
+    status.textContent = "Saving your responses… Please keep this page open.";
 
     try {
-      // 1) Save trial-level data
-      if (hasNewTrialSaver) {
-        await saveParticipantTrialsCSV(participantData.trials || [], `data_${id}.csv`);
-      } else if (hasOldDownloader) {
-        downloadCSV(participantData.trials || [], `data_${id}.csv`);
-      } else {
-        throw new Error("No saver available for trials (saveParticipantTrialsCSV or downloadCSV missing).");
+      const id = participantData.id;
+      if (!trialsSaved) {
+        await saveParticipantTrialsCSV(participantData.trials, TRIALS_FILE_KEY(id));
+        trialsSaved = true;
       }
-
-      // 2) Save post-survey data
-      if (participantData.postSurvey) {
-        if (hasNewGenericSaver && typeof buildTrialsCSVString === "function") {
-          const csvString = buildTrialsCSVString([participantData.postSurvey]);
-          if (csvString) {
-            await saveCSVString(csvString, `survey_${id}.csv`);
-          }
-        } else if (hasOldDownloader) {
-          downloadCSV([participantData.postSurvey], `survey_${id}.csv`);
-        } else {
-          console.warn("[PostSurvey] No saver available for postSurvey CSV; skipping survey save.");
-        }
-      }
-
-      // Only show reboost screen if all save steps above succeeded
+      const csv = buildTrialsCSVString([participantData.postSurvey]);
+      await saveCSVString(csv, SURVEY_FILE_KEY(id));
+      completed = true;
+      window.removeEventListener("beforeunload", warnBeforeLeavingTask);
       showReboostScreen();
-
-    } catch (err) {
-      console.error("Save failed:", err);
-      alert("Save failed: " + (err?.message || String(err)));
+    } catch (error) {
+      console.error("Save failed:", error);
+      status.textContent = "Saving failed. Your answers are still on this page. Check your connection and retry without reloading.";
+      retry.hidden = false;
+      retry.focus();
+    } finally {
+      saving = false;
     }
   }
 
@@ -497,7 +506,7 @@
     }
 
     if (isDemographics) {
-      sub.textContent = "Page 9/10: demographics and gaming experience";
+      sub.textContent = "Page 9/10: demographics and health history";
       root.appendChild(renderDemographicsPage(card, overlay));
       return;
     }
@@ -814,7 +823,7 @@
     const container = document.createElement("div");
 
     const intro = makeInstructionBlock(
-      "Please answer the following questions about yourself and your video game experience."
+      "Please answer the following questions about yourself and your health history."
     );
     container.appendChild(intro);
 
@@ -824,19 +833,9 @@
     container.appendChild(form);
 
     form.appendChild(
-      makeTextInputQuestion({
-        name: "gender",
-        label: "1) Gender",
-        placeholder: "Type your answer here",
-        required: true,
-        initial: _demographicsData?.gender || ""
-      })
-    );
-
-    form.appendChild(
       makeNumberInputQuestion({
         name: "age",
-        label: "2) Age",
+        label: "1) Age in years",
         placeholder: "Enter your age",
         required: true,
         min: 0,
@@ -846,38 +845,13 @@
       })
     );
 
-    form.appendChild(
-      makeSingleChoiceQuestion({
-        name: "game_frequency",
-        label: "3) How frequently do you play video games (e.g. on your phone, PC, console, or at an arcade)?",
-        options: GAME_FREQUENCY_OPTIONS,
+    for (const question of DEMOGRAPHIC_CHOICES) {
+      form.appendChild(makeSingleChoiceQuestion({
+        ...question,
         required: true,
-        initial: _demographicsData?.game_frequency || ""
-      })
-    );
-
-    form.appendChild(
-      makeNumberInputQuestion({
-        name: "weekly_game_hours_past_month",
-        label: "4) How many hours of video games do you play weekly on average over the past month (e.g. phone, PC, console, arcade)?",
-        placeholder: "Enter average hours per week",
-        required: true,
-        min: 0,
-        max: 168,
-        step: 0.5,
-        initial: _demographicsData?.weekly_game_hours_past_month || ""
-      })
-    );
-
-    form.appendChild(
-      makeSingleChoiceQuestion({
-        name: "gamer_identity",
-        label: "5) I am a gamer.",
-        options: GAMER_IDENTITY_OPTIONS,
-        required: true,
-        initial: _demographicsData?.gamer_identity || ""
-      })
-    );
+        initial: _demographicsData?.[question.name] || ""
+      }));
+    }
 
     const btnRow = document.createElement("div");
     btnRow.style.marginTop = "22px";
@@ -1054,6 +1028,7 @@
     form.addEventListener("submit", (e) => {
       e.preventDefault();
 
+      if (finalSubmitted || window.sessionForceEnded) return;
       const result = readSurveyForm(form);
       if (!result.ok) {
         alert(result.msg || "Please complete the required fields.");
@@ -1064,14 +1039,27 @@
       const id = participantData?.id || "unknown";
       const timeElapsed = now - (participantData?.startTime || now);
 
+      finalSubmitted = true;
+      submitBtn.disabled = true;
       const builderFlat = flattenBuilderData(_builderData);
+      // Keep generic 5DCR metadata (e.g. survey_name) on its own trial.
+      const curiosity = Object.fromEntries(
+        Object.entries(participantData.fiveDCR || {}).filter(([key]) =>
+          key.startsWith("fiveDCR_q") || key.endsWith("_avg")
+        )
+      );
 
       participantData.postSurvey = {
         id,
         ...(_demographicsData || {}),
         ...result.data,
         ...builderFlat,
-        time_elapsed: timeElapsed
+        time_elapsed: timeElapsed,
+        // Also retain the questionnaires in the one-row survey CSV.
+        ...participantData.masq,
+        ...participantData.dars,
+        ...participantData.quic5,
+        ...curiosity
       };
 
       (participantData.trials ||= []).push({
@@ -1085,6 +1073,16 @@
         time_elapsed: timeElapsed
       });
 
+      const status = makeInstructionBlock("");
+      status.id = "surveySaveStatus";
+      status.setAttribute("role", "status");
+      const retry = document.createElement("button");
+      retry.id = "surveySaveRetry";
+      retry.type = "button";
+      retry.textContent = "Retry saving";
+      retry.addEventListener("click", finishAndSaveAllData);
+      container.replaceChildren(status, retry);
+      overlay.scrollTop = 0;
       finishAndSaveAllData();
     });
 
@@ -1188,49 +1186,13 @@
     return { root, input, value };
   }
 
-  function makeTextInputQuestion({ name, label, placeholder, required, initial }) {
-    const section = makeSectionCard(label);
-
-    const input = document.createElement("input");
-    input.type = "text";
-    input.name = name;
-    input.placeholder = placeholder || "";
-    input.value = initial || "";
-
-    input.style.width = "100%";
-    input.style.maxWidth = "100%";
-    input.style.boxSizing = "border-box";
-    input.style.display = "block";
-    input.style.marginTop = "6px";
-    input.style.fontSize = "14px";
-    input.style.padding = "12px";
-    input.style.borderRadius = "12px";
-    input.style.border = "1px solid #E7DEBF";
-    input.style.background = "#FFFFFF";
-    input.style.color = THEME.text;
-
-    input.addEventListener("focus", () => {
-      input.style.outline = "none";
-      input.style.boxShadow = THEME.focusShadow;
-      input.style.borderColor = "#CBBE8C";
-    });
-    input.addEventListener("blur", () => {
-      input.style.boxShadow = "none";
-      input.style.borderColor = "#E7DEBF";
-    });
-
-    if (required) input.required = true;
-
-    section.appendChild(input);
-    return section;
-  }
-
   function makeNumberInputQuestion({ name, label, placeholder, required, min, max, step, initial }) {
     const section = makeSectionCard(label);
 
     const input = document.createElement("input");
     input.type = "number";
     input.name = name;
+    input.setAttribute("aria-label", label);
     input.placeholder = placeholder || "";
     input.value = initial || "";
     if (min !== undefined && min !== null) input.min = String(min);
@@ -1267,6 +1229,8 @@
 
   function makeSingleChoiceQuestion({ name, label, options, required, initial }) {
     const section = makeSectionCard(label);
+    section.setAttribute("role", "radiogroup");
+    section.setAttribute("aria-label", label);
 
     const wrap = document.createElement("div");
     wrap.style.display = "flex";
@@ -1724,34 +1688,20 @@
   function readDemographicsForm(form) {
     const fd = new FormData(form);
 
-    const gender = String(fd.get("gender") || "").trim();
     const ageRaw = String(fd.get("age") || "").trim();
-    const frequency = String(fd.get("game_frequency") || "").trim();
-    const weeklyHoursRaw = String(fd.get("weekly_game_hours_past_month") || "").trim();
-    const gamerIdentity = String(fd.get("gamer_identity") || "").trim();
-
-    if (!gender || !ageRaw || !frequency || !weeklyHoursRaw || !gamerIdentity) {
-      return { ok: false, msg: "Please complete all required fields.", data: null };
-    }
-
     const age = Number(ageRaw);
-    if (!Number.isFinite(age) || age < 0 || age > 120) {
+    if (!ageRaw || !Number.isInteger(age) || age < 0 || age > 120) {
       return { ok: false, msg: "Please enter a valid age.", data: null };
     }
 
-    const weeklyHours = Number(weeklyHoursRaw);
-    if (!Number.isFinite(weeklyHours) || weeklyHours < 0 || weeklyHours > 168) {
-      return { ok: false, msg: "Please enter a valid weekly game-hours value.", data: null };
+    const data = { age: String(age) };
+    for (const { name, options } of DEMOGRAPHIC_CHOICES) {
+      const value = fd.get(name);
+      if (!options.includes(value)) {
+        return { ok: false, msg: "Please complete all required fields.", data: null };
+      }
+      data[name] = value;
     }
-
-    const data = {
-      gender: gender,
-      age: String(age),
-      game_frequency: frequency,
-      weekly_game_hours_past_month: String(weeklyHours),
-      gamer_identity: gamerIdentity
-    };
-
     return { ok: true, data };
   }
 
